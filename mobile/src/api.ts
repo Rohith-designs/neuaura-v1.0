@@ -1,4 +1,4 @@
-export { formatINR, SUPPORTED_LANGUAGES } from '../shared/api-contracts';
+export { formatINR, SUPPORTED_LANGUAGES, type ConsentStatus, type ConversationIntent } from '../../shared/api-contracts';
 
 const DEFAULT_API_BASE = 'http://10.0.2.2:8000'; // Android emulator host loopback
 

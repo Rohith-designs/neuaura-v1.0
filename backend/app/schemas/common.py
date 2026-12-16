@@ -250,11 +250,17 @@ class BillGenerateRequest(BaseModel):
     adjustment_reason: str = ""
 
 
+class SessionCloseRequest(BaseModel):
+    allow_empty: bool = False
+    reason: str = ""
+
+
 class PaymentCreateRequest(BaseModel):
     bill_id: str
     method: str  # CASH, UPI, CARD
     amount_paise: int = Field(gt=0)
     idempotency_key: str
+    bill_version: Optional[int] = None
     simulate_outcome: str = "SUCCEEDED"  # SUCCEEDED, PENDING, FAILED, TIMEOUT
 
 

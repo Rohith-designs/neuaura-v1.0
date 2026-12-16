@@ -27,12 +27,16 @@ export type OrderStatus =
   | 'REJECTED'
   | 'CANCELLED';
 
+export type ConsentStatus = 'PENDING' | 'GRANTED' | 'REFUSED';
+
 export type ConversationIntent =
   | 'PLACE_ORDER'
   | 'ADD_ITEM'
   | 'REMOVE_ITEM'
   | 'MODIFY_ITEM'
   | 'CANCEL_ITEM'
+  | 'CONFIRM_ORDER'
+  | 'ASK_CONFIRMATION'
   | 'ASK_MENU'
   | 'REQUEST_SERVICE'
   | 'REQUEST_BILL'

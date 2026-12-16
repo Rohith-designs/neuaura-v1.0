@@ -1,17 +1,21 @@
 from datetime import timedelta
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Body, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from app.authentication.security import enforce_restaurant_scope, get_current_user, record_audit_log
-from app.database.session import get_db, utcnow
+from app.database.session import get_db, iso_utc, utcnow
 from app.models import (
     Bill,
     ConsentRecord,
+    Notification,
     Order,
+    OrderDraft,
+    Payment,
     RestaurantTable,
     ServiceRequest,
     ServiceSession,
@@ -22,8 +26,14 @@ from app.schemas.common import (
     ConsentRequest,
     ServiceRequestCreate,
     ServiceRequestUpdate,
+    SessionCloseRequest,
     SessionStartRequest,
     TableTransferRequest,
+)
+from app.services.order_billing import (
+    collect_session_billable_lines,
+    compute_billable_fingerprint,
+    is_order_billable,
 )
 
 router = APIRouter(prefix="/api", tags=["Tables, Sessions & Service Requests"])
@@ -60,7 +70,17 @@ async def list_tables(
 
     orders_by_session: dict[str, list[Order]] = {}
     if session_ids:
-        orders = list((await db.execute(select(Order).where(Order.session_id.in_(session_ids)))).scalars().all())
+        orders = list(
+            (
+                await db.execute(
+                    select(Order)
+                    .where(Order.session_id.in_(session_ids))
+                    .options(selectinload(Order.items))
+                )
+            )
+            .scalars()
+            .all()
+        )
         for o in orders:
             orders_by_session.setdefault(o.session_id, []).append(o)
 
@@ -78,11 +98,16 @@ async def list_tables(
         sess = session_by_table.get(t.id)
         sess_orders = orders_by_session.get(sess.id, []) if sess else []
         bill = bills_by_session.get(sess.id) if sess else None
-        active_order_count = sum(1 for o in sess_orders if o.status not in ("CANCELLED", "REJECTED"))
+        active_order_count = sum(1 for o in sess_orders if is_order_billable(o))
+        _, live_billable_paise = collect_session_billable_lines(sess_orders)
+        live_fp = compute_billable_fingerprint(sess_orders)
+        bill_is_stale = bool(
+            bill and (bill.is_stale or (bill.orders_fingerprint and bill.orders_fingerprint != live_fp))
+        )
         current_bill_paise = (
             bill.total_paise
-            if bill
-            else sum(o.subtotal_paise for o in sess_orders if o.status not in ("CANCELLED", "REJECTED"))
+            if (bill and not bill_is_stale)
+            else live_billable_paise
         )
         enriched.append(
             {
@@ -99,10 +124,15 @@ async def list_tables(
                         "id": sess.id,
                         "customer_count": sess.customer_count,
                         "consent_status": sess.consent_status,
-                        "started_at": sess.started_at.isoformat(),
+                        "started_at": iso_utc(sess.started_at),
                         "feedback_token": sess.feedback_token,
                         "active_order_count": active_order_count,
                         "current_bill_paise": current_bill_paise,
+                        "bill_id": bill.id if bill else None,
+                        "bill_version": bill.version if bill else None,
+                        "bill_status": bill.status if bill else None,
+                        "bill_is_stale": bill_is_stale,
+                        "bill_remaining_paise": bill.remaining_paise if bill else live_billable_paise,
                     }
                     if sess
                     else None
@@ -232,8 +262,8 @@ async def get_session_details(
         "status": sess.status,
         "consent_status": sess.consent_status,
         "feedback_token": sess.feedback_token,
-        "started_at": sess.started_at.isoformat(),
-        "ended_at": sess.ended_at.isoformat() if sess.ended_at else None,
+        "started_at": iso_utc(sess.started_at),
+        "ended_at": iso_utc(sess.ended_at),
         "orders_count": len(orders),
     }
 
@@ -255,6 +285,7 @@ async def record_voice_consent(
         raise HTTPException(status_code=404, detail="Session not found")
 
     sess.consent_status = "GRANTED" if payload.granted else "REFUSED"
+    sess.consent_updated_at = utcnow()
     db.add(
         ConsentRecord(
             restaurant_id=rest_id,
@@ -271,9 +302,15 @@ async def record_voice_consent(
         resource_type="service_session",
         resource_id=sess.id,
         actor=current_user,
-        details={"granted": payload.granted},
+        details={"granted": payload.granted, "method": payload.method},
     )
     await db.commit()
+    await ws_manager.broadcast(
+        "waiter",
+        "CONSENT_UPDATED",
+        {"session_id": sess.id, "consent_status": sess.consent_status},
+        restaurant_id=rest_id,
+    )
     return {"session_id": sess.id, "consent_status": sess.consent_status}
 
 
@@ -301,12 +338,58 @@ async def transfer_table(
     if not target_waiter:
         raise HTTPException(status_code=404, detail="Target waiter not found")
 
+    prev_waiter_id = table.assigned_waiter_id
     table.assigned_waiter_id = target_waiter.id
     active_sess = (
         await db.execute(select(ServiceSession).where(ServiceSession.table_id == table.id, ServiceSession.status == "ACTIVE"))
     ).scalar_one_or_none()
     if active_sess:
         active_sess.waiter_id = target_waiter.id
+        # Reassign active orders, service requests, and unread kitchen-ready alerts to the new owner
+        active_orders = list(
+            (
+                await db.execute(
+                    select(Order).where(
+                        Order.session_id == active_sess.id,
+                        Order.status.notin_(["SERVED", "CANCELLED", "REJECTED"]),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        active_order_ids = [o.id for o in active_orders]
+        for ord_row in active_orders:
+            ord_row.waiter_id = target_waiter.id
+        if active_order_ids:
+            notifs = list(
+                (
+                    await db.execute(
+                        select(Notification).where(
+                            Notification.related_entity_id.in_(active_order_ids),
+                            Notification.is_read == False,  # noqa: E712
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for n in notifs:
+                n.user_id = target_waiter.id
+        pending_reqs = list(
+            (
+                await db.execute(
+                    select(ServiceRequest).where(
+                        ServiceRequest.session_id == active_sess.id,
+                        ServiceRequest.status != "COMPLETED",
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for req in pending_reqs:
+            req.assigned_employee_id = target_waiter.id
 
     await record_audit_log(
         db,
@@ -314,16 +397,144 @@ async def transfer_table(
         resource_type="restaurant_table",
         resource_id=table.id,
         actor=current_user,
-        details={"target_waiter_id": target_waiter.id},
+        details={"from_waiter_id": prev_waiter_id, "target_waiter_id": target_waiter.id},
     )
     await db.commit()
-    await ws_manager.broadcast("waiter", "TABLE_TRANSFERRED", {"table_id": table.id, "target_waiter_id": target_waiter.id}, restaurant_id=rest_id)
+    transfer_payload = {
+        "table_id": table.id,
+        "table_number": table.table_number,
+        "from_waiter_id": prev_waiter_id,
+        "target_waiter_id": target_waiter.id,
+        "target_waiter_name": target_waiter.full_name,
+    }
+    await ws_manager.broadcast("waiter", "TABLE_TRANSFERRED", transfer_payload, restaurant_id=rest_id)
+    await ws_manager.broadcast("kitchen", "TABLE_TRANSFERRED", transfer_payload, restaurant_id=rest_id)
+    await ws_manager.broadcast("management", "TABLE_TRANSFERRED", transfer_payload, restaurant_id=rest_id)
     return {"status": "transferred", "table_id": table.id, "assigned_waiter_id": target_waiter.id}
+
+
+async def _finalize_session_closure(
+    db: AsyncSession,
+    *,
+    sess: ServiceSession,
+    rest_id: str,
+    current_user: User,
+    closure_reason: str,
+) -> dict:
+    # Idempotent return if already closed — never update ended_at, audit logs, or subsequent sessions!
+    if sess.status == "CLOSED":
+        return {
+            "status": "CLOSED",
+            "session_id": sess.id,
+            "ended_at": iso_utc(sess.ended_at),
+            "already_closed": True,
+        }
+
+    # Cancel any leftover open drafts for this session
+    open_drafts = list(
+        (
+            await db.execute(
+                select(OrderDraft).where(OrderDraft.session_id == sess.id, OrderDraft.status == "DRAFT")
+            )
+        )
+        .scalars()
+        .all()
+    )
+    for d in open_drafts:
+        d.status = "CANCELLED"
+
+    now = utcnow()
+    sess.status = "CLOSED"
+    sess.ended_at = now
+    sess.closed_by_user_id = current_user.id
+    sess.closure_reason = closure_reason
+
+    table = (await db.execute(select(RestaurantTable).where(RestaurantTable.id == sess.table_id))).scalar_one()
+    other_active = (
+        await db.execute(
+            select(ServiceSession).where(
+                ServiceSession.table_id == table.id,
+                ServiceSession.status == "ACTIVE",
+                ServiceSession.id != sess.id,
+            )
+        )
+    ).scalar_one_or_none()
+    if not other_active:
+        table.status = "AVAILABLE"
+
+    await record_audit_log(
+        db,
+        action="SESSION_CLOSED",
+        resource_type="service_session",
+        resource_id=sess.id,
+        actor=current_user,
+        details={"table_number": table.table_number, "reason": closure_reason},
+    )
+    await db.commit()
+
+    closed_payload = {
+        "session_id": sess.id,
+        "table_id": table.id,
+        "table_number": table.table_number,
+        "ended_at": iso_utc(sess.ended_at),
+        "reason": closure_reason,
+    }
+    await ws_manager.broadcast("management", "SESSION_CLOSED", closed_payload, restaurant_id=rest_id)
+    await ws_manager.broadcast("waiter", "SESSION_CLOSED", closed_payload, restaurant_id=rest_id)
+    await ws_manager.broadcast("kitchen", "SESSION_CLOSED", closed_payload, restaurant_id=rest_id)
+    return {
+        "status": "CLOSED",
+        "session_id": sess.id,
+        "ended_at": iso_utc(sess.ended_at),
+        "already_closed": False,
+    }
+
+
+@router.post("/sessions/{session_id}/cancel")
+async def cancel_empty_session(
+    session_id: str,
+    payload: Optional[SessionCloseRequest] = Body(default=None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    rest_id = enforce_restaurant_scope(current_user, None)
+    sess = (
+        await db.execute(
+            select(ServiceSession).where(ServiceSession.id == session_id, ServiceSession.restaurant_id == rest_id)
+        )
+    ).scalar_one_or_none()
+    if not sess:
+        raise HTTPException(status_code=404, detail="Session not found")
+    if sess.status == "CLOSED":
+        return {
+            "status": "CLOSED",
+            "session_id": sess.id,
+            "ended_at": iso_utc(sess.ended_at),
+            "already_closed": True,
+        }
+
+    orders = list(
+        (await db.execute(select(Order).where(Order.session_id == sess.id).options(selectinload(Order.items))))
+        .scalars()
+        .all()
+    )
+    unresolved_orders = [o for o in orders if o.status in ("NEW", "ACCEPTED", "PREPARING", "READY")]
+    if unresolved_orders:
+        raise HTTPException(status_code=409, detail="Cannot cancel session with active kitchen orders.")
+    bill_lines, _ = collect_session_billable_lines(orders)
+    if bill_lines:
+        raise HTTPException(status_code=409, detail="Cannot cancel session with chargeable items. Generate and settle bill instead.")
+
+    reason = (payload.reason if payload and payload.reason else "EMPTY_SESSION_CANCELLED")
+    return await _finalize_session_closure(
+        db, sess=sess, rest_id=rest_id, current_user=current_user, closure_reason=reason
+    )
 
 
 @router.post("/sessions/{session_id}/close")
 async def close_session(
     session_id: str,
+    payload: Optional[SessionCloseRequest] = Body(default=None),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -336,8 +547,20 @@ async def close_session(
     if not sess:
         raise HTTPException(status_code=404, detail="Session not found")
 
-    # Verify outstanding orders & reconciled bills before closing
-    orders = list((await db.execute(select(Order).where(Order.session_id == sess.id))).scalars().all())
+    if sess.status == "CLOSED":
+        return {
+            "status": "CLOSED",
+            "session_id": sess.id,
+            "ended_at": iso_utc(sess.ended_at),
+            "already_closed": True,
+        }
+
+    # Verify outstanding orders, stale/missing bills, unpaid balances & pending payments before closing
+    orders = list(
+        (await db.execute(select(Order).where(Order.session_id == sess.id).options(selectinload(Order.items))))
+        .scalars()
+        .all()
+    )
     unresolved_orders = [o for o in orders if o.status in ("NEW", "ACCEPTED", "PREPARING", "READY")]
     if unresolved_orders:
         raise HTTPException(
@@ -345,25 +568,53 @@ async def close_session(
             detail="Cannot close session while orders are still unserved. Serve or cancel pending orders first.",
         )
 
-    bill = (await db.execute(select(Bill).where(Bill.session_id == sess.id))).scalar_one_or_none()
-    if bill and bill.remaining_paise > 0:
+    payments = list((await db.execute(select(Payment).where(Payment.session_id == sess.id))).scalars().all())
+    if any(p.status == "PENDING" for p in payments):
         raise HTTPException(
             status_code=409,
-            detail=f"Cannot close session with unpaid balance of {bill.remaining_paise} paise.",
+            detail="Cannot close session while payments remain pending verification.",
         )
 
-    sess.status = "CLOSED"
-    sess.ended_at = utcnow()
-    table = (await db.execute(select(RestaurantTable).where(RestaurantTable.id == sess.table_id))).scalar_one()
-    table.status = "AVAILABLE"
+    bill_lines, _ = collect_session_billable_lines(orders)
+    current_fp = compute_billable_fingerprint(orders)
+    bill = (await db.execute(select(Bill).where(Bill.session_id == sess.id))).scalar_one_or_none()
 
-    await record_audit_log(
-        db, action="SESSION_CLOSED", resource_type="service_session", resource_id=sess.id, actor=current_user
+    if bill_lines:
+        if not bill:
+            raise HTTPException(
+                status_code=409,
+                detail="Cannot close session: chargeable items exist without a generated bill.",
+            )
+        if bill.is_stale or (bill.orders_fingerprint != current_fp):
+            bill.is_stale = True
+            if not bill.stale_reason:
+                bill.stale_reason = "Orders changed after bill generation"
+            await db.commit()
+            raise HTTPException(
+                status_code=409,
+                detail="Cannot close session: generated bill is outdated due to order changes. Regenerate and settle the bill.",
+            )
+
+        succeeded_paid = sum(int(p.amount_paise) for p in payments if p.status == "SUCCEEDED")
+        bill.paid_paise = succeeded_paid
+        bill.remaining_paise = max(0, int(bill.total_paise) - succeeded_paid)
+        if bill.remaining_paise > 0 or (bill.total_paise > 0 and bill.status != "PAID"):
+            raise HTTPException(
+                status_code=409,
+                detail=f"Cannot close session with unpaid balance of {bill.remaining_paise} paise.",
+            )
+        closure_reason = (payload.reason if payload and payload.reason else "SETTLED")
+    else:
+        if bill and bill.remaining_paise > 0:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Cannot close session with unpaid balance of {bill.remaining_paise} paise.",
+            )
+        closure_reason = (payload.reason if payload and payload.reason else "EMPTY_SESSION_CLOSED")
+
+    return await _finalize_session_closure(
+        db, sess=sess, rest_id=rest_id, current_user=current_user, closure_reason=closure_reason
     )
-    await db.commit()
-    await ws_manager.broadcast("management", "SESSION_CLOSED", {"session_id": sess.id, "table_number": table.table_number}, restaurant_id=rest_id)
-    await ws_manager.broadcast("waiter", "SESSION_CLOSED", {"session_id": sess.id, "table_number": table.table_number}, restaurant_id=rest_id)
-    return {"status": "CLOSED", "session_id": sess.id}
 
 
 @router.get("/service-requests")
@@ -391,8 +642,8 @@ async def list_service_requests(
             "description": r.description,
             "priority": r.priority,
             "status": r.status,
-            "created_at": r.created_at.isoformat(),
-            "completed_at": r.completed_at.isoformat() if r.completed_at else None,
+            "created_at": iso_utc(r.created_at),
+            "completed_at": iso_utc(r.completed_at),
         }
         for r in reqs
     ]

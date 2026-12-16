@@ -1,36 +1,45 @@
 import json
 import re
+import time
 import unicodedata
 from typing import Any, Optional
 
 import httpx
+from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.ai.translation.provider import detect_language, translate_text
 from app.config import get_settings
-from app.models import MenuItem
+from app.models import ItemAvailability, MenuItem
 
 settings = get_settings()
 
+WORD_CHAR = r"A-Za-z0-9_\u0900-\u097F\u0C00-\u0C7F"
+
 NUMBER_WORDS = {
-    "a": 1, "an": 1, "one": 1, "ek": 1, "okati": 1, "oka": 1, "single": 1,
-    "एक": 1, "ఒక": 1, "ఒకటి": 1,
+    "a": 1, "an": 1, "one": 1, "ek": 1, "okati": 1, "oka": 1, "okka": 1, "single": 1,
+    "एक": 1, "ఒక": 1, "ఒక్క": 1, "ఒకటి": 1, "ఒకటే": 1,
     "two": 2, "do": 2, "rendu": 2, "double": 2, "दो": 2, "రెండు": 2,
     "three": 3, "teen": 3, "moodu": 3, "तीन": 3, "మూడు": 3,
     "four": 4, "char": 4, "chaar": 4, "nalugu": 4, "चार": 4, "నాలుగు": 4,
-    "five": 5, "paanch": 5, "panch": 5, "aidu": 5, "पांच": 5, "ఐదు": 5,
-    "six": 6, "chhe": 6, "aaru": 6,
-    "seven": 7, "saat": 7, "edu": 7,
-    "eight": 8, "aath": 8, "enimidi": 8,
-    "nine": 9, "nau": 9, "tommidi": 9,
-    "ten": 10, "das": 10, "padi": 10,
+    "five": 5, "paanch": 5, "panch": 5, "aidu": 5, "पांच": 5, "पाँच": 5, "ఐదు": 5,
+    "six": 6, "chhe": 6, "che": 6, "aaru": 6, "छह": 6, "ఆరు": 6,
+    "seven": 7, "saat": 7, "edu": 7, "सात": 7, "ఏడు": 7,
+    "eight": 8, "aath": 8, "enimidi": 8, "आठ": 8, "ఎనిమిది": 8,
+    "nine": 9, "nau": 9, "tommidi": 9, "नौ": 9, "తొమ్మిది": 9,
+    "ten": 10, "das": 10, "padi": 10, "दस": 10, "పది": 10,
+}
+
+SPLIT_ORDINAL_WORDS = {
+    "other", "second", "first", "another", "inkokati", "marokati",
+    "dusra", "doosra", "pehle", "pehla", "ఇంకొకటి", "మరొకటి", "दूसरा", "पहला",
 }
 
 CUSTOMIZATION_PATTERNS: list[tuple[re.Pattern, str]] = [
-    (re.compile(r"(?:\bless spicy\b|\bkam teekha\b|\bthoda kam spice\b|\btakkuva karam\b|\bmild\b|\bnot spicy\b|कम तीखा|कम मसालेदार|తక్కువ కారం)", re.I), "Less spicy"),
-    (re.compile(r"(?:\bextra spicy\b|\bzyada teekha\b|\bjyada teekha\b|\bekkuva karam\b|\bmore spicy\b|\bvery spicy\b|ज़्यादा तीखा|ज्यादा तीखा|ఎక్కువ కారం)", re.I), "Extra spicy"),
+    (re.compile(r"(?:\bless spicy\b|\bkam teekha\b|\bkam mirchi\b|\bthoda kam spice\b|\btakkuva karam\b|\bkaram takkuva\b|\bmild\b|\bnot spicy\b|कम तीखा|कम मिर्ची|कम मसालेदार|తక్కువ కారం|కారం తక్కువ(?:గా)?)", re.I), "Less spicy"),
+    (re.compile(r"(?:\bextra spicy\b|\bzyada teekha\b|\bjyada teekha\b|\bzyada mirchi\b|\bekkuva karam\b|\bkaram ekkuva\b|\bmore spicy\b|\bvery spicy\b|ज़्यादा तीखा|ज्यादा तीखा|ఎక్కువ కారం|కారం ఎక్కువ(?:గా)?)", re.I), "Extra spicy"),
     (re.compile(r"(?:\bno onions?\b|\bwithout onions?\b|\bbina onion ke\b|\bbina pyaaz\b|\bbina pyaz\b|\bullipayalu lekunda\b|बिना प्याज|बिना प्याज़|ఉల్లిపాయలు లేకుండా)", re.I), "No onions"),
     (re.compile(r"\b(no garlic|without garlic|bina lehsun)\b", re.I), "No garlic"),
     (re.compile(r"\b(extra raita|more raita|zyada raita)\b", re.I), "Extra raita"),
@@ -50,23 +59,34 @@ CUSTOMIZATION_PATTERNS: list[tuple[re.Pattern, str]] = [
 ]
 
 CORRECTION_MARKERS = re.compile(
-    r"\b(actually|make it|instead|change to|cancel|no wait|sorry|nahi|kaadu|kadu)\b", re.I
+    rf"(?<![{WORD_CHAR}])(actually|make it|make that|change to|change it to|instead|cancel|no wait|wait no|sorry|rather|replace|nahi|nahin|ledu|kaadu|kadu|నహి|నਹੀਂ|नहीं|లేదు|కాదు)(?![{WORD_CHAR}])",
+    re.I,
 )
-CANCEL_KEYWORDS = re.compile(r"\b(cancel|remove|drop|delete|hatado|hatao|vaddu|oddu)\b", re.I)
-BILL_KEYWORDS = re.compile(r"\b(bill|check|cheque|receipt|hisab|billa|బిల్లు|बिल)\b", re.I)
+STANDALONE_CORRECTION = re.compile(
+    r"^\s*(?:sorry|actually|wait|no wait|wait no|ek minute|oka nimisham|क्षमा|माफ कीजिए|సారీ)\s*$",
+    re.I,
+)
+CANCEL_KEYWORDS = re.compile(r"\b(cancel|remove|drop|delete|hatado|hatao|vaddu|oddu)\b|వద్దు|ఒద్దు|हटाओ|कैंसल", re.I)
+BILL_KEYWORDS = re.compile(r"\b(bill|check|cheque|receipt|hisab|billa)\b|బిల్లు|बिल", re.I)
 SERVICE_PATTERNS: list[tuple[re.Pattern, str, str]] = [
-    (re.compile(r"\b(drinking water|glass of water|water|neellu|pani|నీళ్ళు|पानी)\b", re.I), "WATER", "Bring drinking water"),
-    (re.compile(r"\b(spoons?|forks?|cutlery|chamach|spoon)\b", re.I), "SPOONS", "Bring extra spoons/cutlery"),
+    (re.compile(r"\b(drinking water|glass of water|water|neellu|pani)\b|నీళ్ళు|पानी", re.I), "WATER", "Bring drinking water"),
+    (re.compile(r"\b(spoons?|forks?|cutlery|chamach|spoon)\b|స్పూన్|चम्मच", re.I), "SPOONS", "Bring extra spoons/cutlery"),
     (re.compile(r"\b(plates?|extra plate)\b", re.I), "PLATES", "Bring extra plates"),
-    (re.compile(r"\b(clean|wipe|napkin|tissues?|saaf)\b", re.I), "CLEAN_TABLE", "Clean table / provide napkins"),
-    (re.compile(r"\b(call.*manager|manager)\b", re.I), "MANAGER", "Call the restaurant manager"),
+    (re.compile(r"\b(clean|wipe|napkin|tissues?|saaf)\b|నాప్కిన్|नैपकिन", re.I), "CLEAN_TABLE", "Clean table / provide napkins"),
+    (re.compile(r"\b(call.*manager|manager)\b|మేనేజర్|मैनेजर", re.I), "MANAGER", "Call the restaurant manager"),
     (re.compile(r"\b(extra chutney|chutney)\b", re.I), "CONDIMENTS", "Bring extra chutney"),
 ]
 FEEDBACK_KEYWORDS = re.compile(
-    r"\b(taste|bagundi|baagundi|good|great|bad|late|slow|worst|delicious|cold|amazing|service)\b", re.I
+    r"\b(taste|bagundi|baagundi|good|great|bad|late|slow|worst|delicious|cold|amazing|service)\b|బాగుంది|బాగోలేదు|आलस्य|स्वादिष्ट|अच्छा|खराब",
+    re.I,
 )
 MENU_QUESTION_KEYWORDS = re.compile(
-    r"\b(what do you have|menu|available|special|recommend|suggest|veg options|price)\b", re.I
+    r"\b(what do you have|menu|available|special|recommend|suggest|veg options|price)\b|రేటు|ధర|मेनू|कितने का",
+    re.I,
+)
+CUSTOMER_CONFIRM_ONLY = re.compile(
+    r"^\s*(?:yes|yeah|yep|yes please|ok|okay|correct|right|that'?s it|that'?s all|done|confirm|haan|han|ji|avunu|anthe|ya anthe|సరే|అవును|అంతే|యా అంతే|हां|जी|ठीक है)(?:\s+(?:sir|madam|anna|bhaiya|please|thank you|thanks|థ్యాంక్ యూ సార్))*\s*[.!]?\s*$",
+    re.I,
 )
 
 
@@ -76,10 +96,10 @@ CUSTOMIZATION_PATTERNS.extend([
 ])
 # Free-form requests are per-line notes unless the menu explicitly offers them.
 _REQUEST = re.compile(
-    r"\b(extra|more|less|fewer|no|without|light on)\s+(?:the\s+)?"
+    r"(?<!\bone\s)(?<!\btwo\s)(?<!\bthree\s)\b(extra|more|less|fewer|no|without|light on)\s+(?:the\s+)?"
     r"(?:(fresh|raw|green|red|chopped|lemon)\s+)?"
     r"(onions?|lemons?|chill?i(?:es)?|garlic|ginger|ice|sugar|salt|butter|ghee|podi|"
-    r"coriander|mint|oil|cheese|curd|masala|sauce|mayo|mayonnaise|pepper|tomato(?:es)?|"
+    r"coriander|mint|oil|cheese|curd|masala(?!\s+dosas?\b)|sauce|mayo|mayonnaise|pepper|tomato(?:es)?|"
     r"chutney|sambar|raita|paneer|carrot|coconut|gravy|ketchup|cream|spice|juice)\b", re.I
 )
 
@@ -88,18 +108,21 @@ _REQUEST = re.compile(
 def _speech_text(text: str) -> str:
     text = unicodedata.normalize("NFC", text.replace("\u200c", "").replace("\u200d", ""))
     text = re.sub(r"[^\S\n]+", " ", text)
-    return re.sub(r"దో[సశ]ా?(?=లో|కి|కు|పై|మీద|[\s,.;!?।]|$)", "దోస", text)
+    text = re.sub(r"దో[సశ][ాె]?(?=లో|కి|కు|పై|మీద|[\s,.;!?।]|$)", "దోస", text)
+    text = re.sub(r"దో[సశ][ాె]?లు(?=[\s,.;!?।]|$)", "దోసలు", text)
+    return text
 
 
 # Telugu speech often contains the English words "onions" and "lemon".
-_ONION = r"(?:ఆనియన్(?:స్|సు|లు)?|ఆనియన్లు|ఉల్లిపాయ(?:లు|ల్ని)?|ఉల్లి|onions?|ullipaya(?:lu)?)"
-_LEMON = r"(?:నిమ్మకాయ(?:లు)?|నిమ్మరసం|లెమన్|lemon|nimmakaya)"
-_LITTLE = r"\s*(?:(?:కొంచెం|కొంచము|కాస్త|konchem|koncham)\s*)?"
-_LESS = r"(?:తక్కువ(?:గా)?|తగ్గించి|తగ్గించండి|takkuva|thakkuva|less)"
-_EXTRA = r"(?:ఎక్కువ(?:గా)?|ఎక్స్ట్రా|ఎక్స్ ట్రా|extra|ekkuva)"
+_ONION = r"(?:ఆనియన్(?:స్|సు|లు)?|ఆనియన్లు|ఉల్లిపాయ(?:లు|ల్ని|లతో)?|ఉల్లి|onions?|ullipaya(?:lu)?|pyaaz|pyaz|प्या[जज़])"
+_LEMON = r"(?:నిమ్మకాయ(?:లు)?|నిమ్మరసం|లెమన్|lemon|nimmakaya|nimbu|नींबू)"
+_LITTLE = r"\s*(?:(?:కొంచెం|కొంచము|కాస్త|thoda|konchem|koncham)\s*)?"
+_LESS = r"(?:తక్కువ(?:గా)?|తగ్గించి|తగ్గించండి|takkuva|thakkuva|kam|less|कम)"
+_EXTRA = r"(?:ఎక్కువ(?:గా)?|ఎక్స్ట్రా|ఎక్స్ ట్రా|extra|ekkuva|zyada|jyada|ज्यादा|ज़्यादा|अतिरिक्त)"
 CUSTOMIZATION_PATTERNS.extend([
     (re.compile(rf"{_ONION}{_LITTLE}{_LESS}|{_LESS}\s*{_ONION}", re.I), "Less onions"),
-    (re.compile(rf"{_ONION}\s*(?:వద్దు|వేయొద్దు|లేకుండా|వేయకండి|vaddu|lekunda)", re.I), "No onions"),
+    (re.compile(rf"{_ONION}\s*(?:వద్దు|వేయొద్దు|లేకుండా|వేయకండి|vaddu|lekunda|ke bina)|(?:bina|without|no)\s*{_ONION}|बिना\s*प्या[जज़]", re.I), "No onions"),
+    (re.compile(rf"{_ONION}{_LITTLE}{_EXTRA}|{_EXTRA}\s*{_ONION}", re.I), "Extra onions"),
     (re.compile(rf"{_LEMON}{_LITTLE}{_EXTRA}|{_EXTRA}\s*{_LEMON}", re.I), "Extra lemon"),
 ])
 
@@ -152,7 +175,7 @@ def _separate_telugu_references(text: str, aliases: list[tuple[str, MenuItem]]) 
 
 _RECAP = re.compile(
     r"\b(?:finally\s*[,.:–-]?\s*(?:i(?:['’]m| am) telling you|to confirm|the order is|we(?:'ll| will) have)|"
-    r"(?:the |your |my |our )?final order(?: is)?|to (?:recap|confirm)(?: your order)?|"
+    r"(?:the |your |my |our )?final order(?: is)?|to\s+final|final\s+hai|to (?:recap|confirm)(?: your order)?|"
     r"let me (?:read (?:it |that )?back|repeat (?:your |the )?order)|"
     r"ant mein order|aakhri order)\b|చివరిగా ఆర్డర్|आखिरी ऑर्डर", re.I
 )
@@ -162,12 +185,15 @@ _ADD = re.compile(r"\b(?:one more|another|more|add|additional|aur ek|inkoka|inko
 def _extract_customizations(clause: str, allowed: list[str]) -> list[str]:
     labels = [label for pattern, label in CUSTOMIZATION_PATTERNS if pattern.search(clause)]
     lower_clause = clause.casefold()
-    if re.search(r"\b(?:onions?|ullipaya(?:lu)?|ఆనియ(?:న్స్|న్లు)|ఉల్లిపాయలు)\b", clause, re.I) and re.search(
-        r"\b(?:less|fewer|little|reduced|takkuva|konchem|తక్కువ|కొంచెం)\b", lower_clause, re.I
-    ):
-        labels.append("Less onions")
-    if re.search(r"\b(?:lemon|lemons|nimmakaya|లెమన్|నిమ్మకాయ)\b", clause, re.I) and re.search(
-        r"\b(?:extra|more|ekkuva|ఎక్స్[^\s]*|ఎక్కువ)\b", lower_clause, re.I
+    if re.search(r"\b(?:onions?|ullipaya(?:lu)?|ఆనియ(?:న్స్|న్లు)|ఉల్లిపాయ(?:లు|లతో)?)\b|ఆనియన్స్|ఉల్లిపాయ", clause, re.I):
+        if re.search(r"\b(?:less|fewer|little|reduced|takkuva|konchem)\b|తక్కువ|కొంచెం", lower_clause, re.I):
+            labels.append("Less onions")
+        elif re.search(r"\b(?:no|without|lekunda|vaddu|bina)\b|లేకుండా|వద్దు", lower_clause, re.I):
+            labels.append("No onions")
+        elif re.search(r"\b(?:extra|more|ekkuva|zyada|jyada)\b|ఎక్కువ|ఎక్స్ట్రా", lower_clause, re.I):
+            labels.append("Extra onions")
+    if re.search(r"\b(?:lemon|lemons|nimmakaya)\b|లెమన్|నిమ్మకాయ", clause, re.I) and re.search(
+        r"\b(?:extra|more|ekkuva)\b|ఎక్స్[^\s]*|ఎక్కువ", lower_clause, re.I
     ):
         labels.append("Extra lemon")
     for m in _REQUEST.finditer(clause):
@@ -278,8 +304,11 @@ def _find_best_menu_matches(clause: str, alias_index: list[tuple[str, MenuItem]]
     seen_item_ids: set[str] = set()
 
     for alias_text, item in alias_index:
-        # Plural tolerant regex (e.g. biryanis -> biryani)
-        pattern = re.compile(rf"(?<!\w){re.escape(alias_text)}s?(?!\w)", re.IGNORECASE)
+        # Plural tolerant regex across English, Telugu, and Hindi
+        pattern = re.compile(
+            rf"(?<![{WORD_CHAR}]){re.escape(alias_text)}(?:es|s|లు|ెలు|ాలు|याँ|यां|ें)?(?![{WORD_CHAR}])",
+            re.IGNORECASE,
+        )
         for m in pattern.finditer(lower_clause):
             span = (m.start(), m.end())
             if any(not (span[1] <= s or span[0] >= e) for s, e in occupied_spans):
@@ -293,12 +322,20 @@ def _find_best_menu_matches(clause: str, alias_index: list[tuple[str, MenuItem]]
 
 def _detect_ambiguous_terms(clause: str, menu_items: list[MenuItem], matched_items: list[tuple[str, MenuItem]]) -> list[dict]:
     # Check generic family nouns when no specific dish of that family was matched
-    matched_ids = {item.id for _, item in matched_items}
-    generic_families = ["biryani", "dosa", "naan", "roti", "lassi", "rice", "noodles", "curry"]
+    generic_families: list[tuple[str, str]] = [
+        ("biryani", rf"(?<![{WORD_CHAR}])(?:biryanis?|బిర్యానీ(?:లు)?|बिरयानी)(?![{WORD_CHAR}])"),
+        ("dosa", rf"(?<![{WORD_CHAR}])dosas?(?![{WORD_CHAR}])"),
+        ("naan", rf"(?<![{WORD_CHAR}])naans?(?![{WORD_CHAR}])"),
+        ("roti", rf"(?<![{WORD_CHAR}])rotis?(?![{WORD_CHAR}])"),
+        ("lassi", rf"(?<![{WORD_CHAR}])lassis?(?![{WORD_CHAR}])"),
+        ("rice", rf"(?<![{WORD_CHAR}])rice(?![{WORD_CHAR}])"),
+        ("noodles", rf"(?<![{WORD_CHAR}])noodles(?![{WORD_CHAR}])"),
+        ("curry", rf"(?<![{WORD_CHAR}])curr(?:y|ies)(?![{WORD_CHAR}])"),
+    ]
     ambiguities: list[dict] = []
     lower_clause = clause.lower()
-    for fam in generic_families:
-        if re.search(rf"\b{fam}s?\b", lower_clause):
+    for fam, fam_pat in generic_families:
+        if re.search(fam_pat, lower_clause, re.I):
             fam_candidates = [m for m in menu_items if fam in m.name.lower() and m.available and m.is_active]
             already_specific = any(fam in item.name.lower() and item.name.lower() != fam for _, item in matched_items)
             # If user literally said "biryani" without chicken/mutton/veg/egg/paneer/fish
@@ -357,6 +394,20 @@ def deterministic_extract_order(
         for item in (existing_items or [])
     ]
     existing_total = sum(item["unit_price_paise"] * item["quantity"] for item in existing_draft_items)
+
+    if existing_draft_items and CUSTOMER_CONFIRM_ONLY.match(clean_text):
+        return {
+            "intent": "CONFIRM_ORDER",
+            "items": existing_draft_items,
+            "unavailable_items": [],
+            "service_requests": [],
+            "uncertain_fields": [],
+            "clarification_questions": [],
+            "requires_clarification": False,
+            "estimated_total_paise": existing_total,
+            "status": "DRAFT",
+            "notes": "Customer confirmed the current order draft.",
+        }
 
     # Check Feedback / Bill / Service Request BEFORE food order unless food items also present
     alias_index = _build_alias_index(menu_items)
@@ -444,11 +495,19 @@ def deterministic_extract_order(
             "notes": "Customer inquired about menu items.",
         }
 
+    # Normalize item replacement phrases before splitting clauses
+    clean_text = re.sub(r"\breplace\s+([^,.;!?]+?)\s+with\s+", r"cancel \1, ", clean_text, flags=re.I)
+    clean_text = re.sub(r"\binstead of\s+([^,.;!?]+)", r"cancel \1", clean_text, flags=re.I)
+
     # Keep targeting separate from addition. In "దోసలో ... అండ్ ఒక లస్సీ"
     # the onion instruction belongs to the dosa even if lassi was last.
     clean_text = _separate_telugu_references(clean_text, alias_index)
     # Split utterance into clauses on punctuation and conjunctions.
-    clauses = [c.strip() for c in re.split(r"[,.;!?।\n]+|\b(?:aur|and)\b", clean_text) if c.strip()]
+    clauses = [
+        c.strip()
+        for c in re.split(rf"[,.;!?।\n]+|(?<![{WORD_CHAR}])(?:aur|and|और|మరియు|అండ్)(?![{WORD_CHAR}])", clean_text)
+        if c.strip()
+    ]
 
     extracted_items = existing_draft_items
     unavailable_items: list[dict] = []
@@ -458,6 +517,10 @@ def deterministic_extract_order(
     items_by_id = {item.id: item for item in menu_items}
 
     last_item_ref = items_by_id.get(extracted_items[-1]["menu_item_id"]) if extracted_items else None
+
+    def _has_split_ordinal(text_clause: str) -> bool:
+        toks = re.findall(rf"[{WORD_CHAR}]+", text_clause.lower())
+        return any(t in SPLIT_ORDINAL_WORDS for t in toks)
 
     def set_item_quantity(item_id: str, quantity: int) -> None:
         matching = [item for item in extracted_items if item["menu_item_id"] == item_id]
@@ -474,9 +537,15 @@ def deterministic_extract_order(
 
     initial_lines = {id(x) for x in extracted_items}
     previous_request = None
+    pending_correction = False
     for clause in clauses:
         if re.search(r"\b(?:would you like|do you (?:want|need)|did you say|is that correct|how about)\b",clause,re.I):
             continue
+        if STANDALONE_CORRECTION.match(clause):
+            pending_correction = True
+            continue
+        is_correction_clause = pending_correction or bool(CORRECTION_MARKERS.search(clause))
+        pending_correction = False
         clause_matches = _find_best_menu_matches(clause, alias_index)
         # A dish in the locative case ("in that dosa") refers to an
         # existing ordered line. Never send its modifiers to the last drink.
@@ -554,7 +623,8 @@ def deterministic_extract_order(
                 prefix = clause[:pos] if pos >= 0 else clause
                 qty = _extract_leading_qty(prefix) or 1
                 allowed = [m.name for m in item.modifiers]
-                custs = _extract_customizations(clause, allowed)
+                mod_clause = re.sub(re.escape(matched_phrase), " ", clause, flags=re.I)
+                custs = _extract_customizations(mod_clause, allowed)
 
                 if not item.available or not item.is_active:
                     unavailable_items.append(
@@ -571,7 +641,7 @@ def deterministic_extract_order(
                     continue
 
                 # Handle mid-sentence correction like "Give me three chicken biryanis. Actually make it two"
-                if CORRECTION_MARKERS.search(clause) and extracted_items:
+                if is_correction_clause and extracted_items:
                     if any(prev["menu_item_id"] == item.id for prev in extracted_items):
                         set_item_quantity(item.id, qty)
                         latest = next(
@@ -599,20 +669,48 @@ def deterministic_extract_order(
                         "customizations": custs,
                         "available": True,
                         "notes": "",
+                        "confidence": 0.96,
+                        "uncertain": False,
                     }
                 )
                 last_item_ref = item
         else:
             # No explicit dish in this clause — check if it is:
-            # (a) A quantity correction for the previous dish ("Actually make it two")
-            # (b) A customization split for the previous dish ("ek less spicy", "ek bina onion ke", "one less spicy")
+            # (a) A cancellation of the previous dish ("Actually cancel one" / "Cancel it")
+            # (b) A quantity correction for the previous dish ("Actually make it two" / "make that one")
+            # (c) A customization split for the previous dish ("ek less spicy", "the other extra spicy", "ఇంకొకటి ఎక్కువ ఉల్లిపాయలతో")
             allowed = [m.name for m in last_item_ref.modifiers] if last_item_ref else []
             custs = _extract_customizations(clause, allowed)
             qty = _extract_leading_qty(clause)
 
-            if last_item_ref and CORRECTION_MARKERS.search(clause) and qty:
+            if last_item_ref and CANCEL_KEYWORDS.search(clause):
+                cancel_qty = qty
+                for idx in range(len(extracted_items) - 1, -1, -1):
+                    previous = extracted_items[idx]
+                    if previous["menu_item_id"] != last_item_ref.id:
+                        continue
+                    if cancel_qty is not None and cancel_qty < previous["quantity"]:
+                        previous["quantity"] -= cancel_qty
+                        previous["line_total_paise"] = previous["unit_price_paise"] * previous["quantity"]
+                        removed_any = True
+                        cancel_qty = 0
+                        break
+                    extracted_items.pop(idx)
+                    removed_any = True
+                    if cancel_qty is not None:
+                        cancel_qty -= previous["quantity"]
+                        if cancel_qty <= 0:
+                            break
+                    else:
+                        break
+                last_item_ref = items_by_id.get(extracted_items[-1]["menu_item_id"]) if extracted_items else None
+                continue
+
+            if last_item_ref and is_correction_clause and qty:
                 set_item_quantity(last_item_ref.id, qty)
             elif last_item_ref and custs:
+                if qty is None and _has_split_ordinal(clause):
+                    qty = 1
                 current = [x for x in extracted_items if x["menu_item_id"] == last_item_ref.id and id(x) not in initial_lines]
                 if not current:
                     current = [x for x in extracted_items if x["menu_item_id"] == last_item_ref.id]
@@ -692,13 +790,16 @@ def deterministic_extract_order(
                     )
 
     extracted_items = _coalesce(extracted_items, items_by_id)
+    for row in extracted_items:
+        row.setdefault("confidence", 0.95)
+        row.setdefault("uncertain", False)
     # Determine intent
     if removed_any and not extracted_items:
         intent = "CANCEL_ITEM"
     elif re.search(r"\b(one more|additional|extra|add|aur ek|inkoka)\b", lower) and extracted_items:
         intent = "ADD_ITEM"
     elif CORRECTION_MARKERS.search(lower) and extracted_items:
-        intent = "MODIFY_ITEM" if len(extracted_items) == 1 and "make it" in lower and "and" not in lower else "PLACE_ORDER"
+        intent = "MODIFY_ITEM" if len(extracted_items) == 1 and ("make it" in lower or "make that" in lower) and "and" not in lower else "PLACE_ORDER"
     elif extracted_items or unavailable_items or clarification_questions:
         intent = "PLACE_ORDER"
     else:
@@ -706,6 +807,11 @@ def deterministic_extract_order(
 
     total_paise = sum(it["unit_price_paise"] * it["quantity"] for it in extracted_items)
     requires_clarification = len(clarification_questions) > 0 or (intent == "UNKNOWN")
+    if requires_clarification:
+        for row in extracted_items:
+            if any(row["item_name"].lower() in q.lower() or "dosa" in q.lower() and "dosa" in row["item_name"].lower() for q in clarification_questions):
+                row["confidence"] = min(row.get("confidence", 0.95), 0.72)
+                row["uncertain"] = True
 
     return {
         "intent": intent,
@@ -728,11 +834,13 @@ async def extract_order_from_transcript(
     transcript: str,
     language: str = "auto",
     existing_items: Optional[list[dict[str, Any]]] = None,
+    outlet_id: Optional[str] = None,
 ) -> dict:
     """
     Retrieve the restaurant's active menu from PostgreSQL/SQLite, detect/translate text,
-    and extract a strictly schema-validated order draft with DB-grounded prices.
+    and extract a strictly schema-validated order draft with DB-grounded prices and pipeline observability.
     """
+    t_start = time.perf_counter()
     result = await db.execute(
         select(MenuItem)
         .where(MenuItem.restaurant_id == restaurant_id, MenuItem.is_active == True)  # noqa: E712
@@ -743,12 +851,40 @@ async def extract_order_from_transcript(
         )
     )
     menu_items = list(result.scalars().all())
-    detected_lang = detect_language(transcript) if language == "auto" else language
-    translation_res = await translate_text(transcript, source_language=detected_lang, target_language="en")
-    english_transcript = translation_res["translated_text"].strip() or transcript
-    parse_transcript = english_transcript if detected_lang.split("-")[0].lower() != "en" else transcript
+    if outlet_id:
+        avail_rows = list(
+            (
+                await db.execute(
+                    select(ItemAvailability).where(ItemAvailability.outlet_id == outlet_id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        avail_map = {a.menu_item_id: a.is_available for a in avail_rows}
+        for m in menu_items:
+            if m.id in avail_map and not avail_map[m.id]:
+                m.available = False
 
-    # Optional Connected LLM extraction (Gemini / OpenAI) with deterministic validation
+    detected_lang = detect_language(transcript) if language == "auto" else language
+    fallback_used = False
+    fallback_reason: Optional[str] = None
+    try:
+        translation_res = await translate_text(transcript, source_language=detected_lang, target_language="en")
+    except Exception as exc:
+        fallback_used = True
+        fallback_reason = f"translation_failed: {exc}"
+        translation_res = {
+            "translated_text": transcript,
+            "provider": "fallback_original",
+            "is_simulated": True,
+        }
+    english_transcript = translation_res["translated_text"].strip() or transcript
+    # Prefer native multilingual extraction when translation is local/deterministic
+    parse_transcript = transcript if translation_res.get("is_simulated") else (
+        english_transcript if detected_lang.split("-")[0].lower() != "en" else transcript
+    )
+
     provider_used = "deterministic_menu_nlp"
     extraction: Optional[dict] = None
 
@@ -762,13 +898,17 @@ async def extract_order_from_transcript(
             extraction = await _call_gemini_extraction(parse_transcript, menu_items, existing_items)
             provider_used = "gemini"
         except Exception as exc:
-            raise RuntimeError(f"Connected Gemini extraction failed: {exc}") from exc
+            fallback_used = True
+            fallback_reason = f"gemini_failed: {exc}"
+            provider_used = "deterministic_fallback"
     elif not settings.is_demo_mode and settings.LLM_PROVIDER in ("auto", "openai") and settings.OPENAI_API_KEY:
         try:
             extraction = await _call_openai_extraction(parse_transcript, menu_items, existing_items)
             provider_used = "openai"
         except Exception as exc:
-            raise RuntimeError(f"Connected OpenAI extraction failed: {exc}") from exc
+            fallback_used = True
+            fallback_reason = f"openai_failed: {exc}"
+            provider_used = "deterministic_fallback"
 
     if extraction is None:
         extraction = deterministic_extract_order(parse_transcript, menu_items, existing_items)
@@ -791,13 +931,24 @@ async def extract_order_from_transcript(
                     f"Which {candidate['item_name']} should have this request? {candidate['notes']}"
                 )
 
+    latency_ms = round((time.perf_counter() - t_start) * 1000, 2)
     return {
         **extraction,
         "detected_language": detected_lang,
         "original_transcript": transcript,
         "translated_transcript": translation_res["translated_text"],
         "provider": provider_used,
-        "is_simulated": provider_used == "deterministic_menu_nlp",
+        "is_simulated": provider_used in ("deterministic_menu_nlp", "deterministic_fallback", "menu_recap"),
+        "pipeline_stages": {
+            "language_detected": detected_lang,
+            "translation_provider": translation_res.get("provider", "identity"),
+            "extraction_provider": provider_used,
+            "menu_grounded": True,
+            "fallback_used": fallback_used,
+            "fallback_reason": fallback_reason,
+            "uncertain_items_count": sum(1 for it in extraction.get("items", []) if it.get("uncertain")),
+            "latency_ms": latency_ms,
+        },
     }
 
 

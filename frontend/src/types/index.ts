@@ -38,6 +38,11 @@ export interface TableInfo {
     feedback_token: string;
     active_order_count: number;
     current_bill_paise: number;
+    bill_id?: string | null;
+    bill_version?: number | null;
+    bill_status?: string | null;
+    bill_is_stale?: boolean;
+    bill_remaining_paise?: number;
   } | null;
 }
 
@@ -71,9 +76,11 @@ export interface OrderItem {
   quantity: number;
   unit_price_paise: number;
   line_total_paise: number;
+  original_line_total_paise?: number;
   customizations: string[];
   notes?: string;
   prep_status?: string;
+  is_billable?: boolean;
 }
 
 export interface Order {
@@ -99,6 +106,10 @@ export interface Order {
   preparing_at?: string | null;
   ready_at?: string | null;
   served_at?: string | null;
+  ready_items_count?: number;
+  active_items_count?: number;
+  unavailable_items_count?: number;
+  cancelled_items_count?: number;
   items: OrderItem[];
 }
 
@@ -126,8 +137,12 @@ export interface Bill {
   id: string;
   bill_number: string;
   session_id: string;
+  session_status?: string;
   table_id: string;
   table_number: string;
+  version: number;
+  is_stale: boolean;
+  stale_reason?: string;
   subtotal_paise: number;
   cgst_paise: number;
   sgst_paise: number;
@@ -140,6 +155,7 @@ export interface Bill {
   status: string;
   split_count: number;
   created_at: string;
+  paid_at?: string | null;
   items: {
     id: string;
     item_name: string;
@@ -154,9 +170,11 @@ export interface Bill {
     method: string;
     amount_paise: number;
     status: string;
+    bill_version?: number;
     provider: string;
     is_simulated: boolean;
     created_at: string;
+    verified_at?: string | null;
   }[];
 }
 

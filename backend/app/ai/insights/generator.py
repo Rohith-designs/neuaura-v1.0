@@ -14,6 +14,7 @@ from app.models import (
     OrderItem,
     SentimentResult,
 )
+from app.services.order_billing import is_item_billable, is_order_billable
 
 
 async def generate_database_insights(
@@ -33,7 +34,7 @@ async def generate_database_insights(
     order_q = select(Order).where(Order.restaurant_id == restaurant_id, Order.created_at >= since)
     if outlet_id:
         order_q = order_q.where(Order.outlet_id == outlet_id)
-    orders = list((await db.execute(order_q)).scalars().all())
+    orders = [o for o in (await db.execute(order_q)).scalars().all() if is_order_billable(o)]
     order_ids = [o.id for o in orders]
 
     order_items = []
@@ -72,10 +73,10 @@ async def generate_database_insights(
 
     generated: list[dict] = []
 
-    # 1. Dish demand vs sentiment insight
+    # 1. Dish demand vs sentiment insight (require meaningful sample size >= 2 orders)
     item_qty = Counter()
     for it in order_items:
-        if it.prep_status != "CANCELLED":
+        if is_item_billable(it):
             item_qty[it.item_name] += it.quantity
 
     neg_by_item = Counter()

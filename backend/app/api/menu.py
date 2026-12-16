@@ -11,6 +11,7 @@ from sqlalchemy.orm import selectinload
 from app.authentication.security import enforce_restaurant_scope, get_current_user, record_audit_log, require_roles
 from app.database.session import get_db
 from app.models import MenuAlias, MenuCategory, MenuItem, MenuModifier, MenuVariant, User
+from app.realtime.ws_manager import ws_manager
 from app.schemas.common import MenuItemCreateRequest, MenuItemUpdateRequest
 
 router = APIRouter(prefix="/api/menu", tags=["Menu Management"])
@@ -196,7 +197,20 @@ async def update_menu_item(
     await record_audit_log(db, action="MENU_ITEM_UPDATED", resource_type="menu_item", resource_id=item.id, actor=current_user)
     await db.commit()
     cat = (await db.execute(select(MenuCategory).where(MenuCategory.id == item.category_id))).scalar_one()
-    return _serialize_item(item, cat.name)
+    serialized = _serialize_item(item, cat.name)
+    await ws_manager.broadcast(
+        "kitchen",
+        "MENU_UPDATED",
+        {"id": item.id, "name": item.name, "available": item.available},
+        restaurant_id=rest_id,
+    )
+    await ws_manager.broadcast(
+        "waiter",
+        "MENU_UPDATED",
+        {"id": item.id, "name": item.name, "available": item.available},
+        restaurant_id=rest_id,
+    )
+    return serialized
 
 
 @router.delete("/items/{item_id}")

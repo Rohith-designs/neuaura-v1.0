@@ -1,6 +1,15 @@
-# NEUAURA V1.0 — Every conversation. Connected.
+# NEUAURA v1.1 — Every conversation. Connected.
 
 NEUAURA is an AI-powered wearable restaurant service and intelligence platform built for Indian casual dining restaurants (currency: `INR`, timezone: `Asia/Kolkata`, languages: English, Telugu, Hindi, and code-mixed conversations).
+
+## Release v1.1 Documentation
+
+- [V1_1_IMPLEMENTATION_REPORT.md](file:///C:/Users/adaka/Desktop/NEUAURA/HYD/neuaura-one/docs/V1_1_IMPLEMENTATION_REPORT.md) — Architecture, security & reliability upgrades
+- [BUG_FIXES.md](file:///C:/Users/adaka/Desktop/NEUAURA/HYD/neuaura-one/docs/BUG_FIXES.md) — Original issues, root causes & fixes
+- [TEST_RESULTS.md](file:///C:/Users/adaka/Desktop/NEUAURA/HYD/neuaura-one/docs/TEST_RESULTS.md) — Automated verification & build matrix
+- [AI_ACCURACY_REPORT.md](file:///C:/Users/adaka/Desktop/NEUAURA/HYD/neuaura-one/docs/AI_ACCURACY_REPORT.md) — 105-conversation deterministic multilingual benchmark
+- [PILOT_READINESS.md](file:///C:/Users/adaka/Desktop/NEUAURA/HYD/neuaura-one/docs/PILOT_READINESS.md) — Pilot checklist & readiness classification
+- [KNOWN_LIMITATIONS.md](file:///C:/Users/adaka/Desktop/NEUAURA/HYD/neuaura-one/docs/KNOWN_LIMITATIONS.md) — External provider & physical hardware requirements
 
 ## Applications Included
 
@@ -86,10 +95,22 @@ Use the **Development Role Selector** on `http://localhost:5173/` or sign in man
 | Restaurant Owner | `owner` | `Owner@123` | `/management` |
 | Platform Admin | `admin` | `Admin@123` | `/admin` |
 
+## Database Migrations
+
+Upgrade existing SQLite or PostgreSQL databases safely without losing data:
+
+```bash
+cd backend
+python -m alembic upgrade head
+```
+
+Demo data is seeded only when running in demo mode (`NEUAURA_MODE=demo`) or non-production environments; production startup (`APP_ENV=production` with `NEUAURA_MODE != demo`) skips automatic demo seeding.
+
 ## Testing
 
 ```bash
 npm run test:backend
 npm run test:frontend
-npm test
+npm --prefix frontend run build
+npx --prefix mobile tsc -p mobile/tsconfig.json --noEmit
 ```

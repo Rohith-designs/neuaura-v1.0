@@ -4,16 +4,26 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
-from sqlalchemy import select
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.audio.processor import process_audio_bytes
 from app.ai.speech.provider import synthesize_speech, transcribe_audio
 from app.ai.translation.provider import translate_text
-from app.authentication.security import enforce_restaurant_scope, get_current_user
+from app.authentication.security import enforce_restaurant_scope, get_current_user, record_audit_log, require_roles
 from app.config import get_settings
-from app.database.session import get_db
-from app.models import AudioProcessingEvent, Conversation, ConversationMessage, ServiceSession, Translation, User
+from app.database.session import get_db, iso_utc, utcnow
+from app.models import (
+    AudioProcessingEvent,
+    Conversation,
+    ConversationMessage,
+    Order,
+    OrderDraft,
+    RestaurantSettings,
+    ServiceSession,
+    Translation,
+    User,
+)
 from app.schemas.common import SpeakRequest, TranscribeRequest, TranslateRequest
 
 router = APIRouter(prefix="/api", tags=["AI Audio, Speech & Translation"])
@@ -43,9 +53,15 @@ async def process_audio_endpoint(
     db: AsyncSession = Depends(get_db),
 ):
     rest_id = enforce_restaurant_scope(current_user, None)
+    rest_settings = (
+        await db.execute(select(RestaurantSettings).where(RestaurantSettings.restaurant_id == rest_id))
+    ).scalar_one_or_none()
+    require_consent = True if not rest_settings else rest_settings.require_recording_consent
+
     valid_session_id = None
+    sess = None
     if session_id:
-        session = (
+        sess = (
             await db.execute(
                 select(ServiceSession).where(
                     ServiceSession.id == session_id,
@@ -53,13 +69,26 @@ async def process_audio_endpoint(
                 )
             )
         ).scalar_one_or_none()
-        valid_session_id = session.id if session else None
+        valid_session_id = sess.id if sess else None
+
     raw_bytes = await file.read()
     if not raw_bytes:
         raise HTTPException(status_code=400, detail="Audio file is empty")
     max_bytes = settings.MAX_AUDIO_UPLOAD_MB * 1024 * 1024
     if len(raw_bytes) > max_bytes:
         raise HTTPException(status_code=413, detail="Audio payload exceeds maximum upload size")
+
+    if require_consent:
+        if sess is not None and sess.consent_status != "GRANTED":
+            raise HTTPException(
+                status_code=403,
+                detail=f"Recording consent is {sess.consent_status}. Explicit GRANTED consent is required before audio capture.",
+            )
+        if run_stt and sess is None:
+            raise HTTPException(
+                status_code=403,
+                detail="An active session with GRANTED recording consent is required for speech transcription.",
+            )
 
     try:
         proc = process_audio_bytes(
@@ -235,6 +264,15 @@ async def get_session_conversations(
     db: AsyncSession = Depends(get_db),
 ):
     rest_id = enforce_restaurant_scope(current_user, None)
+    sess = (
+        await db.execute(
+            select(ServiceSession).where(ServiceSession.id == session_id, ServiceSession.restaurant_id == rest_id)
+        )
+    ).scalar_one_or_none()
+    if not sess:
+        raise HTTPException(status_code=404, detail="Service session not found")
+    if current_user.role not in ("platform_admin", "restaurant_owner", "restaurant_manager") and sess.waiter_id != current_user.id:
+        raise HTTPException(status_code=403, detail="Unauthorized to access customer transcripts for this session")
     convs = list(
         (
             await db.execute(
@@ -272,8 +310,107 @@ async def get_session_conversations(
                 "translated_text": m.translated_text,
                 "target_language": m.target_language,
                 "intent": m.intent,
-                "created_at": m.created_at.isoformat(),
+                "created_at": iso_utc(m.created_at),
             }
             for m in msgs
         ],
     }
+
+
+@router.delete("/privacy/sessions/{session_id}/transcripts")
+async def delete_session_transcripts(
+    session_id: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    rest_id = enforce_restaurant_scope(current_user, None)
+    sess = (
+        await db.execute(
+            select(ServiceSession).where(ServiceSession.id == session_id, ServiceSession.restaurant_id == rest_id)
+        )
+    ).scalar_one_or_none()
+    if not sess:
+        raise HTTPException(status_code=404, detail="Service session not found")
+    if current_user.role not in ("platform_admin", "restaurant_owner", "restaurant_manager") and sess.waiter_id != current_user.id:
+        raise HTTPException(status_code=403, detail="Unauthorized to delete transcripts for this session")
+
+    convs = list(
+        (await db.execute(select(Conversation.id).where(Conversation.session_id == sess.id))).scalars().all()
+    )
+    if convs:
+        await db.execute(delete(ConversationMessage).where(ConversationMessage.conversation_id.in_(convs)))
+        await db.execute(delete(Conversation).where(Conversation.id.in_(convs)))
+    await db.execute(delete(Translation).where(Translation.session_id == sess.id))
+    await db.execute(
+        update(AudioProcessingEvent)
+        .where(AudioProcessingEvent.session_id == sess.id)
+        .values(raw_transcript=None, processed_transcript=None)
+    )
+    await db.execute(
+        update(OrderDraft)
+        .where(OrderDraft.session_id == sess.id)
+        .values(original_transcript="[REDACTED]", translated_transcript="[REDACTED]")
+    )
+    await db.execute(
+        update(Order)
+        .where(Order.session_id == sess.id)
+        .values(original_transcript=None)
+    )
+    await record_audit_log(
+        db,
+        action="SESSION_TRANSCRIPTS_DELETED",
+        resource_type="service_session",
+        resource_id=sess.id,
+        actor=current_user,
+    )
+    await db.commit()
+    return {"status": "deleted", "session_id": sess.id}
+
+
+@router.post("/privacy/retention/purge")
+async def purge_expired_transcripts(
+    current_user: User = Depends(require_roles("platform_admin", "restaurant_owner", "restaurant_manager")),
+    db: AsyncSession = Depends(get_db),
+):
+    from datetime import timedelta
+
+    rest_id = enforce_restaurant_scope(current_user, None)
+    rest_settings = (
+        await db.execute(select(RestaurantSettings).where(RestaurantSettings.restaurant_id == rest_id))
+    ).scalar_one_or_none()
+    retention_days = rest_settings.transcript_retention_days if rest_settings else settings.TRANSCRIPT_RETENTION_DAYS
+    cutoff = utcnow() - timedelta(days=max(1, retention_days))
+
+    old_convs = list(
+        (
+            await db.execute(
+                select(Conversation.id).where(Conversation.restaurant_id == rest_id, Conversation.created_at < cutoff)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if old_convs:
+        await db.execute(delete(ConversationMessage).where(ConversationMessage.conversation_id.in_(old_convs)))
+        await db.execute(delete(Conversation).where(Conversation.id.in_(old_convs)))
+    await db.execute(delete(Translation).where(Translation.restaurant_id == rest_id, Translation.created_at < cutoff))
+    await db.execute(
+        update(AudioProcessingEvent)
+        .where(AudioProcessingEvent.restaurant_id == rest_id, AudioProcessingEvent.created_at < cutoff)
+        .values(raw_transcript=None, processed_transcript=None)
+    )
+    await db.execute(
+        update(Order)
+        .where(Order.restaurant_id == rest_id, Order.created_at < cutoff)
+        .values(original_transcript=None)
+    )
+    await record_audit_log(
+        db,
+        action="RETENTION_PURGE_EXECUTED",
+        resource_type="restaurant",
+        resource_id=rest_id,
+        actor=current_user,
+        details={"retention_days": retention_days, "purged_conversations": len(old_convs)},
+    )
+    await db.commit()
+    return {"status": "purged", "retention_days": retention_days, "purged_conversations": len(old_convs)}

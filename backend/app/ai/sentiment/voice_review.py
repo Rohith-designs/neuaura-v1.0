@@ -4,13 +4,15 @@ import re
 
 TOPICS = {
     "overall_experience": r"overall|experience|anubhavam|అనుభవం|अनुभव",
-    "service_speed": r"\b(?:service|speed|slow|minutes?|wait|time|late|quick|fast|delay|delayed|der|alasyam)\b|సర్వీస్|సేవ|ఆలస్యం|सेवा|सर्विस|देर",
-    "staff_behaviour": r"staff|waiter|friendly|rude|polite|behaviou?r|సిబ్బంది|स्टाफ",
+    "spice_preference": r"spicy|spice|chilli|chili|mirchi|karam|teekha|కారం|तीखा",
+    "food_temperature": r"cold|lukewarm|temperature|thanda|చల్లగా|ठंडा",
+    "service_speed": r"\b(?:service|speed|slow|minutes?|wait|waited|time|late|quick|fast|delay|delayed|took too long|too long|der|alasyam)\b|సర్వీస్|సేవ|ఆలస్యం|सेवा|सर्विस|देर",
+    "staff_behaviour": r"staff|waiter|server|friendly|rude|polite|behaviou?r|సిబ్బంది|स्टाफ",
     "portion_size": r"portion|quantity|serving size|పరిమాణం|मात्रा",
     "cleanliness": r"clean|dirty|hygiene|washroom|పరిశుభ్ర|सफाई",
     "ambience": r"ambien[ct]e|atmosphere|music|noise|seating|వాతావరణం|माहौल",
     "pricing": r"pric|expensive|value|cost|worth|overpriced|ధర|कीमत|दाम",
-    "food_quality": r"food|taste|dosa|biryani|idli|lassi|fresh|tasty|meal|sambar|dishes|dish\b|రుచి|ఆహారం|खाना|स्वाद",
+    "food_quality": r"food|taste|dosa|biryani|idli|lassi|fresh|tasty|delicious|meal|sambar|dishes|dish\b|రుచి|ఆహారం|खाना|स्वाद",
 }
 NUM = {
     x: i
@@ -80,7 +82,7 @@ def estimate(s):
     ):
         return 1
     if re.search(
-        r"\b(?:not (?:very )?(?:good|great|clean|happy|satisfied)|bad|poor|slow|late|cold|delay(?:ed)?|dirty|rude|small|bland|expensive|overpriced|disappointed|kharab|baledu|baa?goledu|alasyam|der|achh?a nahi)\b|బాగోలేదు|ఆలస్యం|खराब|अच्छा नहीं|देर",
+        r"\b(?:not (?:very )?(?:good|great|clean|happy|satisfied)|bad|poor|slow|late|cold|lukewarm|delay(?:ed)?|dirty|rude|small|bland|expensive|overpriced|disappointed|too spicy|took too long|too long|could be improved|needs improvement|could be better|kharab|baledu|baa?goledu|alasyam|der|achh?a nahi)\b|బాగోలేదు|ఆలస్యం|खराब|अच्छा नहीं|देर",
         s,
     ):
         return 2

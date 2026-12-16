@@ -13,7 +13,7 @@ from app.authentication.security import (
     record_audit_log,
     require_roles,
 )
-from app.database.session import get_db, utcnow
+from app.database.session import get_db, iso_utc, utcnow
 from app.models import Device, DeviceAssignment, DeviceEvent, User
 from app.realtime.ws_manager import ws_manager
 from app.schemas.common import DevicePairRequest, DeviceRegisterRequest, DeviceStatusEventRequest
@@ -35,7 +35,7 @@ def _serialize_device(d: Device, assignment: Optional[DeviceAssignment] = None, 
         "is_charging": d.is_charging,
         "is_active": d.is_active,
         "is_maintenance": d.is_maintenance,
-        "last_heartbeat_at": d.last_heartbeat_at.isoformat() if d.last_heartbeat_at else None,
+        "last_heartbeat_at": iso_utc(d.last_heartbeat_at),
         "last_vibration": d.last_vibration,
         "last_notification": d.last_notification,
         "assigned_waiter_id": assignment.waiter_user_id if assignment else None,
@@ -317,7 +317,7 @@ async def get_device_logs(
             "vibration_pattern": e.vibration_pattern,
             "battery_percent": e.battery_percent,
             "payload": e.payload,
-            "created_at": e.created_at.isoformat(),
+            "created_at": iso_utc(e.created_at),
         }
         for e in events
     ]

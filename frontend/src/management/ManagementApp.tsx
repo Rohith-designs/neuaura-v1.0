@@ -29,6 +29,7 @@ import {
   BarChart,
   CartesianGrid,
   Cell,
+  Legend,
   Pie,
   PieChart,
   ResponsiveContainer,
@@ -41,6 +42,7 @@ import { useWebSocketChannel } from '../hooks/useWebSocket';
 import { AppTopBar } from '../components/AppTopBar';
 import { ModalDialog } from '../components/ModalDialog';
 import { ThemeToggle } from '../components/ThemeToggle';
+import { formatISTTime } from '../utils/time';
 import { formatINR, type Bill, type MenuItem, type Order, type TableInfo, type WearableDevice } from '../types';
 
 type MgmtSection =
@@ -118,28 +120,97 @@ export function ManagementApp() {
   });
 
   const qs = `?days=${daysFilter}${outletFilter ? `&outlet_id=${outletFilter}` : ''}`;
+  const outletQs = outletFilter ? `?outlet_id=${outletFilter}` : '';
 
   const restQ = useQuery({ queryKey: ['restaurant-current'], queryFn: () => apiFetch<any>('/api/restaurants/current') });
-  const overviewQ = useQuery({ queryKey: ['analytics-overview', daysFilter, outletFilter], queryFn: () => apiFetch<any>(`/api/analytics/overview${qs}`) });
-  const salesQ = useQuery({ queryKey: ['analytics-sales', daysFilter], queryFn: () => apiFetch<any>(`/api/analytics/sales?days=${daysFilter}`) });
-  const menuAnalyticsQ = useQuery({ queryKey: ['analytics-menu', daysFilter], queryFn: () => apiFetch<any>(`/api/analytics/menu?days=${daysFilter}`) });
-  const serviceQ = useQuery({ queryKey: ['analytics-service', daysFilter], queryFn: () => apiFetch<any>(`/api/analytics/service?days=${daysFilter}`) });
-  const fbAnalyticsQ = useQuery({ queryKey: ['analytics-fb', daysFilter], queryFn: () => apiFetch<any>(`/api/analytics/feedback?days=${daysFilter}`) });
-  const empAnalyticsQ = useQuery({ queryKey: ['analytics-emp'], queryFn: () => apiFetch<any[]>('/api/analytics/employees') });
-  const devAnalyticsQ = useQuery({ queryKey: ['analytics-dev'], queryFn: () => apiFetch<any>('/api/analytics/devices') });
-  const insightsQ = useQuery({ queryKey: ['analytics-insights', daysFilter, outletFilter], queryFn: () => apiFetch<any[]>(`/api/analytics/insights${qs}`) });
+  const overviewQ = useQuery({
+    queryKey: ['analytics-overview', daysFilter, outletFilter],
+    queryFn: () => apiFetch<any>(`/api/analytics/overview${qs}`),
+    enabled: section === 'overview',
+  });
+  const salesQ = useQuery({
+    queryKey: ['analytics-sales', daysFilter, outletFilter],
+    queryFn: () => apiFetch<any>(`/api/analytics/sales${qs}`),
+    enabled: section === 'analytics',
+  });
+  const menuAnalyticsQ = useQuery({
+    queryKey: ['analytics-menu', daysFilter, outletFilter],
+    queryFn: () => apiFetch<any>(`/api/analytics/menu${qs}`),
+    enabled: section === 'analytics',
+  });
+  const serviceQ = useQuery({
+    queryKey: ['analytics-service', daysFilter, outletFilter],
+    queryFn: () => apiFetch<any>(`/api/analytics/service${qs}`),
+    enabled: section === 'kitchen_perf',
+  });
+  const fbAnalyticsQ = useQuery({
+    queryKey: ['analytics-fb', daysFilter, outletFilter],
+    queryFn: () => apiFetch<any>(`/api/analytics/feedback${qs}`),
+    enabled: section === 'feedback' || section === 'sentiment',
+  });
+  const empAnalyticsQ = useQuery({
+    queryKey: ['analytics-emp', outletFilter],
+    queryFn: () => apiFetch<any[]>(`/api/analytics/employees${outletQs}`),
+    enabled: section === 'analytics',
+  });
+  const devAnalyticsQ = useQuery({
+    queryKey: ['analytics-dev', outletFilter],
+    queryFn: () => apiFetch<any>(`/api/analytics/devices${outletQs}`),
+    enabled: section === 'analytics',
+  });
+  const insightsQ = useQuery({
+    queryKey: ['analytics-insights', daysFilter, outletFilter],
+    queryFn: () => apiFetch<any[]>(`/api/analytics/insights${qs}`),
+    enabled: section === 'ai_insights',
+  });
 
-  const ordersQ = useQuery({ queryKey: ['orders'], queryFn: () => apiFetch<Order[]>('/api/orders') });
-  const tablesQ = useQuery({ queryKey: ['tables'], queryFn: () => apiFetch<TableInfo[]>('/api/tables') });
-  const menuQ = useQuery({ queryKey: ['menu'], queryFn: () => apiFetch<{ categories: any[]; items: MenuItem[] }>('/api/menu?include_inactive=true') });
-  const employeesQ = useQuery({ queryKey: ['employees'], queryFn: () => apiFetch<any[]>('/api/employees') });
-  const devicesQ = useQuery({ queryKey: ['devices'], queryFn: () => apiFetch<WearableDevice[]>('/api/devices') });
-  const billsQ = useQuery({ queryKey: ['bills'], queryFn: () => apiFetch<Bill[]>('/api/bills') });
-  const paymentsQ = useQuery({ queryKey: ['payments'], queryFn: () => apiFetch<any[]>('/api/payments') });
-  const feedbackQ = useQuery({ queryKey: ['feedback-list'], queryFn: () => apiFetch<any[]>('/api/feedback') });
+  const ordersQ = useQuery({
+    queryKey: ['orders'],
+    queryFn: () => apiFetch<Order[]>('/api/orders'),
+    enabled: section === 'orders' || section === 'live_ops',
+  });
+  const tablesQ = useQuery({
+    queryKey: ['tables'],
+    queryFn: () => apiFetch<TableInfo[]>('/api/tables'),
+    enabled: section === 'live_ops' || section === 'tables',
+  });
+  const menuQ = useQuery({
+    queryKey: ['menu'],
+    queryFn: () => apiFetch<{ categories: any[]; items: MenuItem[] }>('/api/menu?include_inactive=true'),
+    enabled: section === 'menu',
+  });
+  const employeesQ = useQuery({
+    queryKey: ['employees'],
+    queryFn: () => apiFetch<any[]>('/api/employees'),
+    enabled: section === 'employees',
+  });
+  const devicesQ = useQuery({
+    queryKey: ['devices'],
+    queryFn: () => apiFetch<WearableDevice[]>('/api/devices'),
+    enabled: section === 'devices',
+  });
+  const billsQ = useQuery({
+    queryKey: ['bills'],
+    queryFn: () => apiFetch<Bill[]>('/api/bills'),
+    enabled: section === 'billing',
+  });
+  const paymentsQ = useQuery({
+    queryKey: ['payments'],
+    queryFn: () => apiFetch<any[]>('/api/payments'),
+    enabled: section === 'payments',
+  });
+  const feedbackQ = useQuery({
+    queryKey: ['feedback-list', outletFilter],
+    queryFn: () => apiFetch<any[]>(`/api/feedback${outletQs}`),
+    enabled: section === 'feedback' || section === 'sentiment',
+  });
 
   const ws = useWebSocketChannel('management', () => {
     qc.invalidateQueries({ queryKey: ['analytics-overview'] });
+    qc.invalidateQueries({ queryKey: ['analytics-sales'] });
+    qc.invalidateQueries({ queryKey: ['analytics-service'] });
+    qc.invalidateQueries({ queryKey: ['analytics-fb'] });
+    qc.invalidateQueries({ queryKey: ['analytics-insights'] });
     qc.invalidateQueries({ queryKey: ['orders'] });
     qc.invalidateQueries({ queryKey: ['tables'] });
     qc.invalidateQueries({ queryKey: ['bills'] });
@@ -261,7 +332,7 @@ export function ManagementApp() {
                   { label: "Avg Order Value", value: formatINR(ov.average_order_value_paise) },
                   { label: "Connected Wearables", value: `${ov.connected_wearables}/${ov.total_wearables}` },
                   { label: "Avg Prep Time", value: `${ov.avg_prep_time_minutes} min` },
-                  { label: "Delayed Orders", value: String(ov.delayed_orders_count) },
+                  { label: "Pending Review", value: String(ov.pending_review_count ?? 0) },
                 ].map((kpi) => (
                   <div key={kpi.label} className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5">
                     <div className="text-[11px] text-[var(--text-muted)]">{kpi.label}</div>
@@ -283,7 +354,8 @@ export function ManagementApp() {
                           <XAxis dataKey="item_name" tick={{ fontSize: 11 }} />
                           <YAxis allowDecimals={false} tick={{ fontSize: 11 }} />
                           <Tooltip />
-                          <Bar dataKey="quantity" fill="#0F766E" radius={[6, 6, 0, 0]} />
+                          <Legend />
+                          <Bar dataKey="quantity" name="Units Ordered" fill="#0F766E" radius={[6, 6, 0, 0]} />
                         </BarChart>
                       </ResponsiveContainer>
                     </div>
@@ -304,7 +376,7 @@ export function ManagementApp() {
                             nameKey="name"
                             cx="50%"
                             cy="50%"
-                            outerRadius={80}
+                            outerRadius={76}
                             label
                           >
                             {Object.keys(ov.feedback_distribution).map((_, idx) => (
@@ -312,6 +384,7 @@ export function ManagementApp() {
                             ))}
                           </Pie>
                           <Tooltip />
+                          <Legend />
                         </PieChart>
                       </ResponsiveContainer>
                     </div>
@@ -321,20 +394,86 @@ export function ManagementApp() {
             </div>
           )}
 
-          {/* LIVE OPERATIONS & TABLES */}
-          {(section === 'live_ops' || section === 'tables') && (
+          {/* LIVE OPERATIONS */}
+          {section === 'live_ops' && (
+            <div className="space-y-4">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5">
+                  <div className="text-[11px] text-[var(--text-muted)]">Occupied Tables</div>
+                  <div className="text-lg font-bold mt-1">
+                    {(tablesQ.data || []).filter((t) => t.status === 'OCCUPIED').length} / {(tablesQ.data || []).length}
+                  </div>
+                </div>
+                <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5">
+                  <div className="text-[11px] text-[var(--text-muted)]">Active Kitchen Orders</div>
+                  <div className="text-lg font-bold mt-1">
+                    {(ordersQ.data || []).filter((o) => !['SERVED', 'CANCELLED', 'REJECTED'].includes(o.status)).length}
+                  </div>
+                </div>
+                <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5">
+                  <div className="text-[11px] text-[var(--text-muted)]">Ready For Pickup</div>
+                  <div className="text-lg font-bold mt-1 text-emerald-600">
+                    {(ordersQ.data || []).filter((o) => o.status === 'READY' || o.status === 'PARTIALLY_READY').length}
+                  </div>
+                </div>
+                <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5">
+                  <div className="text-[11px] text-[var(--text-muted)]">Stale Bills Open</div>
+                  <div className="text-lg font-bold mt-1 text-amber-600">
+                    {(tablesQ.data || []).filter((t) => t.active_session?.bill_is_stale).length}
+                  </div>
+                </div>
+              </div>
+
+              <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
+                <h2 className="text-sm font-semibold mb-3">Active Kitchen Queue</h2>
+                {(ordersQ.data || []).filter((o) => !['SERVED', 'CANCELLED', 'REJECTED'].includes(o.status)).length === 0 ? (
+                  <p className="text-xs text-[var(--text-muted)] py-6 text-center">No active orders in kitchen queue.</p>
+                ) : (
+                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                    {(ordersQ.data || [])
+                      .filter((o) => !['SERVED', 'CANCELLED', 'REJECTED'].includes(o.status))
+                      .map((o) => (
+                        <div key={o.id} className="rounded-xl border border-[var(--border-subtle)] p-3 space-y-1 text-xs">
+                          <div className="flex justify-between items-center font-semibold">
+                            <span>{o.order_number} · Table {o.table_number}</span>
+                            <span className="px-2 py-0.5 rounded bg-[var(--bg-secondary)]">{o.status}</span>
+                          </div>
+                          <div className="text-[var(--text-muted)]">
+                            Waiter: {o.waiter_name || 'Staff'} · Created {formatISTTime(o.created_at)}
+                          </div>
+                          <div>
+                            {o.items.map((it) => `${it.item_name} × ${it.quantity} (${it.prep_status || 'ORDERED'})`).join(', ')}
+                          </div>
+                        </div>
+                      ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* TABLES */}
+          {section === 'tables' && (
             <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3">
-              {(tablesQ.data || []).map((t) => (
-                <div key={t.id} className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 space-y-1">
+              {(tablesQ.data || []).length === 0 ? (
+                <p className="text-xs text-[var(--text-muted)] col-span-full py-10 text-center">No tables configured for this outlet.</p>
+              ) : (tablesQ.data || []).map((t) => (
+                <div key={t.id} className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 space-y-1.5">
                   <div className="flex justify-between items-center">
                     <span className="font-bold">Table {t.table_number}</span>
                     <span className="text-[10px] px-2 py-0.5 rounded-full bg-[var(--bg-secondary)] font-semibold">{t.status}</span>
                   </div>
                   <div className="text-xs text-[var(--text-muted)]">{t.section_name} · {t.capacity} seats</div>
-                  <div className="text-xs">{t.assigned_waiter_name || 'Unassigned'}</div>
+                  <div className="text-xs">Assigned: {t.assigned_waiter_name || 'Unassigned'}</div>
                   {t.active_session && (
-                    <div className="text-xs font-semibold text-[#0F766E] pt-1">
-                      {t.active_session.customer_count} guests · {formatINR(t.active_session.current_bill_paise)}
+                    <div className="text-xs font-semibold text-[#0F766E] pt-1 space-y-0.5">
+                      <div>{t.active_session.customer_count} guests · {formatINR(t.active_session.current_bill_paise)}</div>
+                      <div className="text-[11px] font-normal text-[var(--text-muted)]">
+                        Consent: {t.active_session.consent_status}
+                        {t.active_session.bill_is_stale && (
+                          <span className="ml-1.5 text-amber-600 font-semibold">· Bill Stale</span>
+                        )}
+                      </div>
                     </div>
                   )}
                 </div>
@@ -569,22 +708,55 @@ export function ManagementApp() {
 
           {/* KITCHEN PERFORMANCE */}
           {section === 'kitchen_perf' && serviceQ.data && (
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-              {[
-                { label: 'Avg Accept Time', value: `${serviceQ.data.avg_accept_minutes} min` },
-                { label: 'Avg Kitchen Prep', value: `${serviceQ.data.avg_prep_minutes} min` },
-                { label: 'Ready → Served', value: `${serviceQ.data.avg_ready_to_served_minutes} min` },
-                { label: 'Service Req Completion', value: `${serviceQ.data.avg_service_request_minutes} min` },
-                { label: 'Delayed Orders', value: String(serviceQ.data.delayed_orders) },
-                { label: 'Rejected Orders', value: String(serviceQ.data.rejected_orders) },
-                { label: 'Cancelled Orders', value: String(serviceQ.data.cancelled_orders) },
-                { label: 'Order Corrections', value: String(serviceQ.data.corrected_orders) },
-              ].map((m) => (
-                <div key={m.label} className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
-                  <div className="text-xs text-[var(--text-muted)]">{m.label}</div>
-                  <div className="text-xl font-bold mt-1">{m.value}</div>
-                </div>
-              ))}
+            <div className="space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                {[
+                  {
+                    label: 'Order Acceptance Time',
+                    desc: 'Order creation to kitchen acceptance',
+                    value: `${serviceQ.data.order_acceptance_time_minutes ?? serviceQ.data.avg_accept_minutes} min`,
+                    n: serviceQ.data.timing_sample_sizes?.acceptance ?? serviceQ.data.sample_sizes?.acceptance ?? 0,
+                  },
+                  {
+                    label: 'Kitchen Preparation Time',
+                    desc: 'Kitchen acceptance to food readiness',
+                    value: `${serviceQ.data.kitchen_preparation_time_minutes ?? serviceQ.data.avg_prep_minutes} min`,
+                    n: serviceQ.data.timing_sample_sizes?.preparation ?? serviceQ.data.sample_sizes?.preparation ?? 0,
+                  },
+                  {
+                    label: 'Serving Time',
+                    desc: 'Food readiness to served',
+                    value: `${serviceQ.data.serving_time_minutes ?? serviceQ.data.avg_ready_to_served_minutes} min`,
+                    n: serviceQ.data.timing_sample_sizes?.serving ?? serviceQ.data.sample_sizes?.serving ?? 0,
+                  },
+                  {
+                    label: 'Total Fulfillment Time',
+                    desc: 'Order creation to served',
+                    value: `${serviceQ.data.total_fulfillment_time_minutes ?? serviceQ.data.avg_total_fulfillment_minutes ?? 0} min`,
+                    n: serviceQ.data.timing_sample_sizes?.total_fulfillment ?? serviceQ.data.sample_sizes?.fulfillment ?? 0,
+                  },
+                ].map((m) => (
+                  <div key={m.label} className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
+                    <div className="text-xs font-semibold">{m.label}</div>
+                    <div className="text-xl font-bold mt-1">{m.value}</div>
+                    <div className="text-[11px] text-[var(--text-muted)] mt-1">{m.desc} (n={m.n})</div>
+                  </div>
+                ))}
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+                {[
+                  { label: 'Service Req Completion', value: `${serviceQ.data.avg_service_request_minutes} min` },
+                  { label: 'Delayed Orders', value: String(serviceQ.data.delayed_orders) },
+                  { label: 'Rejected Orders', value: String(serviceQ.data.rejected_orders) },
+                  { label: 'Cancelled Orders', value: String(serviceQ.data.cancelled_orders) },
+                  { label: 'Order Corrections', value: String(serviceQ.data.corrected_orders) },
+                ].map((m) => (
+                  <div key={m.label} className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
+                    <div className="text-xs text-[var(--text-muted)]">{m.label}</div>
+                    <div className="text-xl font-bold mt-1">{m.value}</div>
+                  </div>
+                ))}
+              </div>
             </div>
           )}
 
@@ -645,8 +817,8 @@ export function ManagementApp() {
             </div>
           )}
 
-          {/* FEEDBACK & SENTIMENT */}
-          {(section === 'feedback' || section === 'sentiment') && (
+          {/* CUSTOMER FEEDBACK SUBMISSIONS */}
+          {section === 'feedback' && (
             <div className="space-y-4">
               {fbAnalyticsQ.data && (
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
@@ -655,70 +827,161 @@ export function ManagementApp() {
                     <div className="text-xl font-bold mt-1">{fbAnalyticsQ.data.total_feedback}</div>
                   </div>
                   <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
-                    <div className="text-xs text-[var(--text-muted)]">Mixed / Review Needed</div>
-                    <div className="text-xl font-bold mt-1">{fbAnalyticsQ.data.sentiment_distribution?.mixed || 0}</div>
-                  </div>
-                  <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
-                    <div className="text-xs text-[var(--text-muted)]">Average Rating</div>
-                    <div className="text-xl font-bold mt-1">{fbAnalyticsQ.data.average_rating ?? 'N/A'}</div>
-                  </div>
-                  <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
-                    <div className="text-xs text-[var(--text-muted)]">Top Complaint</div>
-                    <div className="text-sm font-bold mt-1">
-                      {fbAnalyticsQ.data.frequent_complaints?.[0]?.category || 'None'}
+                    <div className="text-xs text-[var(--text-muted)]">Customer Rating</div>
+                    <div className="text-xl font-bold mt-1">
+                      {fbAnalyticsQ.data.customer_average_rating != null ? `${fbAnalyticsQ.data.customer_average_rating}/5` : 'No rating'}
                     </div>
+                    <div className="text-[11px] text-[var(--text-muted)]">n={fbAnalyticsQ.data.customer_rating_count ?? 0}</div>
+                  </div>
+                  <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
+                    <div className="text-xs text-[var(--text-muted)]">AI-Estimated Rating</div>
+                    <div className="text-xl font-bold mt-1">
+                      {fbAnalyticsQ.data.estimated_average_rating != null ? `${fbAnalyticsQ.data.estimated_average_rating}/5` : 'Insufficient evidence'}
+                    </div>
+                    <div className="text-[11px] text-[var(--text-muted)]">n={fbAnalyticsQ.data.estimated_rating_count ?? 0}</div>
+                  </div>
+                  <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
+                    <div className="text-xs text-[var(--text-muted)]">Pending Review</div>
+                    <div className="text-xl font-bold mt-1">{fbAnalyticsQ.data.pending_review_count ?? 0}</div>
                   </div>
                 </div>
               )}
 
-              <div className="space-y-3">
-                {(feedbackQ.data || []).map((f) => (
-                  <div key={f.id} className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 space-y-2">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="text-xs font-semibold">
-                        {f.capture_method} · Lang: {f.language} · {f.scoring?.source === 'estimated' ? `Estimated · ${f.scoring.score}/5` :
-                          f.scoring?.source === 'manual' ? `Entered · ${f.rating}/5` : `Rating · ${f.rating ?? 'N/A'}`}
+              {(feedbackQ.data || []).length === 0 ? (
+                <p className="text-xs text-[var(--text-muted)] py-10 text-center">No customer feedback records yet.</p>
+              ) : (
+                <div className="space-y-3">
+                  {(feedbackQ.data || []).map((f) => (
+                    <div key={f.id} className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="text-xs font-semibold">
+                          {f.capture_method} · Lang: {f.language} ·{' '}
+                          {f.rating != null
+                            ? `Customer Rating: ${f.rating}/5`
+                            : f.scoring?.score != null
+                              ? `AI Estimated: ${f.scoring.score}/5`
+                              : 'Unrated'}
+                        </div>
+                        <span className="text-xs px-2.5 py-0.5 rounded-full bg-[var(--bg-secondary)] font-semibold uppercase">
+                          {f.overall_sentiment}
+                        </span>
                       </div>
-                      <span className="text-xs px-2.5 py-0.5 rounded-full bg-[var(--bg-secondary)] font-semibold uppercase">
-                        {f.overall_sentiment}
+                      <p className="text-sm m-0">{f.translated_text || f.original_text || '(Skipped)'}</p>
+                      {f.translated_text && f.translated_text !== f.original_text && (
+                        <p className="text-xs text-[var(--text-muted)] m-0">Original: {f.original_text}</p>
+                      )}
+                      <div className="flex flex-wrap gap-1.5">
+                        {(f.aspects || []).map((a: any, i: number) => (
+                          <span key={i} className="text-[11px] px-2 py-0.5 rounded-lg bg-[var(--bg-secondary)]">
+                            {a.category}: <strong>{a.sentiment}</strong> {a.evidence ? `("${a.evidence}")` : ''}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* SENTIMENT ANALYSIS & REVIEW QUEUE */}
+          {section === 'sentiment' && (
+            <div className="space-y-4">
+              {fbAnalyticsQ.data && (
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                  <section className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
+                    <h2 className="text-sm font-semibold mb-3">Sentiment Breakdown (n={fbAnalyticsQ.data.total_feedback})</h2>
+                    {Object.keys(fbAnalyticsQ.data.sentiment_distribution || {}).length === 0 ? (
+                      <p className="text-xs text-[var(--text-muted)] py-8 text-center">No sentiment data in selected window.</p>
+                    ) : (
+                      <div className="h-56">
+                        <ResponsiveContainer width="100%" height="100%">
+                          <PieChart>
+                            <Pie
+                              data={Object.entries(fbAnalyticsQ.data.sentiment_distribution).map(([name, value]) => ({ name, value }))}
+                              dataKey="value"
+                              nameKey="name"
+                              cx="50%"
+                              cy="50%"
+                              outerRadius={70}
+                              label
+                            >
+                              {Object.keys(fbAnalyticsQ.data.sentiment_distribution).map((_, idx) => (
+                                <Cell key={idx} fill={CHART_COLORS[idx % CHART_COLORS.length]} />
+                              ))}
+                            </Pie>
+                            <Tooltip />
+                            <Legend />
+                          </PieChart>
+                        </ResponsiveContainer>
+                      </div>
+                    )}
+                  </section>
+
+                  <section className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 space-y-3">
+                    <div className="flex items-center justify-between">
+                      <h2 className="text-sm font-semibold m-0">Aspect Signals & Top Complaints</h2>
+                      <span className="text-xs px-2.5 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 font-semibold">
+                        Pending Review: {fbAnalyticsQ.data.pending_review_count ?? 0}
                       </span>
                     </div>
-                    <p className="text-sm m-0">{f.translated_text || f.original_text || '(Skipped)'}</p>
-                    {f.translated_text && f.translated_text !== f.original_text && (
-                      <p className="text-xs text-[var(--text-muted)] m-0">Original: {f.original_text}</p>
-                    )}
-                    <div className="flex flex-wrap gap-1.5">
-                      {(f.aspects || []).map((a: any, i: number) => (
-                        <span key={i} className="text-[11px] px-2 py-0.5 rounded-lg bg-[var(--bg-secondary)]">
-                          {a.category} {f.scoring?.ratings?.filter((r: any) => r.category === a.category).map((r: any) =>
-                            <span key={r.category}>{r.score}/5 ({r.source}) </span>)}<strong>{a.sentiment}</strong> {a.related_item ? `(${a.related_item})` : ''}
-                        </span>
-                      ))}
-                    </div>
-                    {f.requires_manager_review && (
-                      <div className="flex items-center gap-2 pt-1">
-                        <span className="text-[11px] text-amber-600 font-medium">Flagged for manager review:</span>
-                        {['positive', 'mixed', 'negative'].map((ovSent) => (
-                          <button
-                            key={ovSent}
-                            type="button"
-                            onClick={async () => {
-                              await apiFetch(`/api/feedback/${f.id}/override-sentiment`, {
-                                method: 'PATCH',
-                                body: JSON.stringify({ overall_sentiment: ovSent }),
-                              });
-                              qc.invalidateQueries({ queryKey: ['feedback-list'] });
-                            }}
-                            className="px-2 py-0.5 rounded border border-[var(--border-subtle)] text-[11px]"
-                          >
-                            Mark {ovSent}
-                          </button>
+                    {Object.keys(fbAnalyticsQ.data.aspect_breakdown || {}).length === 0 ? (
+                      <p className="text-xs text-[var(--text-muted)] py-6 text-center">No multi-aspect signals extracted yet.</p>
+                    ) : (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+                        {Object.entries(fbAnalyticsQ.data.aspect_breakdown).map(([cat, counts]: [string, any]) => (
+                          <div key={cat} className="rounded-xl bg-[var(--bg-secondary)] p-2.5 flex items-center justify-between">
+                            <span className="font-semibold capitalize">{cat.replace(/_/g, ' ')}</span>
+                            <span className="font-mono text-[11px]">
+                              +{counts.positive || 0} / -{counts.negative || 0} / !{counts.needs_improvement || 0}
+                            </span>
+                          </div>
                         ))}
                       </div>
                     )}
-                  </div>
-                ))}
-              </div>
+                  </section>
+                </div>
+              )}
+
+              <section className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 space-y-3">
+                <h2 className="text-sm font-semibold m-0">Manager Review Queue</h2>
+                {(feedbackQ.data || []).filter((f) => f.requires_manager_review).length === 0 ? (
+                  <p className="text-xs text-[var(--text-muted)] py-6 text-center">All flagged feedback has been reviewed.</p>
+                ) : (
+                  (feedbackQ.data || [])
+                    .filter((f) => f.requires_manager_review)
+                    .map((f) => (
+                      <div key={f.id} className="rounded-xl border border-amber-500/40 bg-amber-500/5 p-3 space-y-2">
+                        <div className="flex justify-between text-xs">
+                          <span className="font-semibold">Detected: {f.overall_sentiment} ({f.language})</span>
+                          <span className="text-[var(--text-muted)]">{formatISTTime(f.created_at)}</span>
+                        </div>
+                        <p className="text-sm m-0">{f.translated_text || f.original_text}</p>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-[11px] text-amber-600 font-medium">Confirm / override:</span>
+                          {['positive', 'mixed', 'negative'].map((ovSent) => (
+                            <button
+                              key={ovSent}
+                              type="button"
+                              onClick={async () => {
+                                await apiFetch(`/api/feedback/${f.id}/override-sentiment`, {
+                                  method: 'PATCH',
+                                  body: JSON.stringify({ overall_sentiment: ovSent }),
+                                });
+                                qc.invalidateQueries({ queryKey: ['feedback-list'] });
+                                qc.invalidateQueries({ queryKey: ['analytics-fb'] });
+                                qc.invalidateQueries({ queryKey: ['analytics-overview'] });
+                              }}
+                              className="px-2.5 py-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[11px] font-medium"
+                            >
+                              Mark {ovSent}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    ))
+                )}
+              </section>
             </div>
           )}
 
@@ -729,20 +992,25 @@ export function ManagementApp() {
                 <section className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
                   <h2 className="text-sm font-semibold mb-3">Payment Method Distribution (INR)</h2>
                   <div className="h-60">
-                    <ResponsiveContainer width="100%" height="100%">
-                      <BarChart
-                        data={(salesQ.data?.payment_methods || []).map((p: any) => ({
-                          method: p.method,
-                          rupees: p.amount_paise / 100,
-                        }))}
-                      >
-                        <CartesianGrid strokeDasharray="3 3" opacity={0.2} />
-                        <XAxis dataKey="method" tick={{ fontSize: 11 }} />
-                        <YAxis tick={{ fontSize: 11 }} />
-                        <Tooltip />
-                        <Bar dataKey="rupees" fill="#14B8A6" radius={[6, 6, 0, 0]} />
-                      </BarChart>
-                    </ResponsiveContainer>
+                    {(salesQ.data?.payment_methods || []).length === 0 ? (
+                      <p className="text-xs text-[var(--text-muted)] py-10 text-center">No settled payments in this period.</p>
+                    ) : (
+                      <ResponsiveContainer width="100%" height="100%">
+                        <BarChart
+                          data={(salesQ.data?.payment_methods || []).map((p: any) => ({
+                            method: p.method,
+                            rupees: p.amount_paise / 100,
+                          }))}
+                        >
+                          <CartesianGrid strokeDasharray="3 3" opacity={0.2} />
+                          <XAxis dataKey="method" tick={{ fontSize: 11 }} />
+                          <YAxis tick={{ fontSize: 11 }} />
+                          <Tooltip formatter={(val: any) => [`₹${val}`, 'Amount']} />
+                          <Legend />
+                          <Bar dataKey="rupees" name="Collected Revenue (INR)" fill="#14B8A6" radius={[6, 6, 0, 0]} />
+                        </BarChart>
+                      </ResponsiveContainer>
+                    )}
                   </div>
                 </section>
 
@@ -790,9 +1058,11 @@ export function ManagementApp() {
           {/* AI INSIGHTS */}
           {section === 'ai_insights' && (
             <div className="space-y-3">
-              {(insightsQ.data || []).map((ins, i) => (
+              {(insightsQ.data || []).length === 0 ? (
+                <p className="text-xs text-[var(--text-muted)] py-10 text-center">Insufficient operational records in this window to generate grounded insights.</p>
+              ) : (insightsQ.data || []).map((ins, i) => (
                 <article key={i} className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 space-y-2">
-                  <div className="flex items-center justify-between">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <h2 className="text-base font-semibold m-0">{ins.title}</h2>
                     <span className="text-[11px] px-2 py-0.5 rounded bg-[var(--bg-secondary)] font-mono">
                       {ins.category} · n={ins.sample_size} · {ins.time_range}
@@ -814,14 +1084,14 @@ export function ManagementApp() {
               <div className="flex flex-wrap gap-3">
                 <button
                   type="button"
-                  onClick={() => downloadProtectedFile('/api/reports/export.csv', 'neuaura_orders_report.csv')}
+                  onClick={() => downloadProtectedFile(`/api/reports/export.csv${outletQs}`, 'neuaura_orders_report.csv')}
                   className="px-4 py-2.5 rounded-xl bg-[#0F766E] text-white text-xs font-semibold inline-flex items-center gap-2"
                 >
                   <Download className="w-4 h-4" aria-hidden="true" /> Export Orders CSV
                 </button>
                 <button
                   type="button"
-                  onClick={() => downloadProtectedFile('/api/reports/daily.pdf', 'neuaura_daily_report.pdf')}
+                  onClick={() => downloadProtectedFile(`/api/reports/daily.pdf${outletQs}`, 'neuaura_daily_report.pdf')}
                   className="px-4 py-2.5 rounded-xl border border-[var(--border-subtle)] text-xs font-semibold inline-flex items-center gap-2"
                 >
                   <Download className="w-4 h-4" aria-hidden="true" /> Download Daily Performance PDF
@@ -871,6 +1141,45 @@ export function ManagementApp() {
                     setBanner('Billing tax mode updated.');
                   }}
                 />
+              </div>
+              <div className="border-t border-[var(--border-subtle)] pt-4 flex items-center justify-between">
+                <div>
+                  <h3 className="text-sm font-semibold m-0">Shared Food-Runner Mode</h3>
+                  <p className="text-xs text-[var(--text-muted)] m-0">
+                    When enabled, any floor waiter can mark ready orders served. Disable to enforce table-owner delivery.
+                  </p>
+                </div>
+                <input
+                  type="checkbox"
+                  aria-label="Enable shared food runner mode"
+                  checked={Boolean(restQ.data.settings.shared_food_runner_mode)}
+                  onChange={async (e) => {
+                    await apiFetch('/api/restaurants/settings', {
+                      method: 'PATCH',
+                      body: JSON.stringify({ shared_food_runner_mode: e.target.checked }),
+                    });
+                    qc.invalidateQueries({ queryKey: ['restaurant-current'] });
+                    setBanner('Food-runner routing mode updated.');
+                  }}
+                />
+              </div>
+              <div className="border-t border-[var(--border-subtle)] pt-4 flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-sm font-semibold m-0">Transcript Retention & Privacy</h3>
+                  <p className="text-xs text-[var(--text-muted)] m-0">
+                    Purge guest voice transcripts older than the configured retention window ({restQ.data.settings.transcript_retention_days ?? 30} days).
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const res = await apiFetch<{ purged_turns: number }>('/api/privacy/retention/purge', { method: 'POST' });
+                    setBanner(`Purged ${res.purged_turns} expired transcript turns.`);
+                  }}
+                  className="px-3 py-2 rounded-xl border border-[var(--border-subtle)] text-xs font-semibold"
+                >
+                  Purge Expired Transcripts
+                </button>
               </div>
             </div>
           )}

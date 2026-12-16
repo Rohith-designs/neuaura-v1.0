@@ -17,7 +17,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from app.database.session import Base, utcnow
+from app.database.session import Base, UTCDateTime, utcnow
 
 
 def new_id() -> str:
@@ -25,9 +25,9 @@ def new_id() -> str:
 
 
 class TimestampMixin:
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+        UTCDateTime(), default=utcnow, onupdate=utcnow, nullable=False
     )
 
 
@@ -100,6 +100,7 @@ class RestaurantSettings(Base, TimestampMixin):
     transcript_retention_days: Mapped[int] = mapped_column(Integer, default=30, nullable=False)
     pos_provider: Mapped[str] = mapped_column(String(40), default="simulator", nullable=False)
     delay_threshold_minutes: Mapped[int] = mapped_column(Integer, default=15, nullable=False)
+    shared_food_runner_mode: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
     restaurant: Mapped["Restaurant"] = relationship(back_populates="settings")
 
@@ -147,7 +148,7 @@ class User(Base, TimestampMixin):
     phone: Mapped[str] = mapped_column(String(30), default="", nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     is_demo_user: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
-    last_login_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_login_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime(), nullable=True)
 
     employee: Mapped[Optional["Employee"]] = relationship(back_populates="user", uselist=False)
 
@@ -177,8 +178,8 @@ class Shift(Base, TimestampMixin):
     outlet_id: Mapped[str] = mapped_column(ForeignKey("outlets.id", ondelete="CASCADE"), index=True)
     employee_id: Mapped[str] = mapped_column(ForeignKey("employees.id", ondelete="CASCADE"), index=True)
     status: Mapped[str] = mapped_column(String(20), default="ACTIVE", nullable=False)  # ACTIVE, ENDED
-    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
-    ended_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    started_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow, nullable=False)
+    ended_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime(), nullable=True)
     notes: Mapped[str] = mapped_column(Text, default="", nullable=False)
 
 
@@ -206,7 +207,7 @@ class Device(Base, TimestampMixin):
     is_charging: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     is_maintenance: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
-    last_heartbeat_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_heartbeat_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime(), nullable=True)
     last_vibration: Mapped[Optional[str]] = mapped_column(String(40), nullable=True)
     last_notification: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
@@ -219,8 +220,8 @@ class DeviceAssignment(Base, TimestampMixin):
     waiter_user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
     restaurant_id: Mapped[str] = mapped_column(ForeignKey("restaurants.id", ondelete="CASCADE"), index=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
-    paired_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
-    unpaired_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    paired_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow, nullable=False)
+    unpaired_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime(), nullable=True)
 
 
 class DeviceEvent(Base, TimestampMixin):
@@ -282,9 +283,12 @@ class ServiceSession(Base, TimestampMixin):
         String(20), default="PENDING", nullable=False
     )  # PENDING, GRANTED, REFUSED
     feedback_token: Mapped[str] = mapped_column(String(64), unique=True, default=new_id, nullable=False)
-    feedback_token_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
-    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
-    ended_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    feedback_token_expires_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime(), nullable=True)
+    consent_updated_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime(), nullable=True)
+    closed_by_user_id: Mapped[Optional[str]] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    closure_reason: Mapped[str] = mapped_column(String(60), default="", nullable=False)
+    started_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow, nullable=False)
+    ended_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime(), nullable=True)
 
     __table_args__ = (
         Index(
@@ -505,6 +509,7 @@ class Order(Base, TimestampMixin):
     waiter_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"), index=True)
     draft_id: Mapped[Optional[str]] = mapped_column(ForeignKey("order_drafts.id", ondelete="SET NULL"))
     idempotency_key: Mapped[str] = mapped_column(String(100), unique=True, nullable=False, index=True)
+    payload_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     round_number: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     status: Mapped[str] = mapped_column(
         String(30), default="NEW", nullable=False, index=True
@@ -516,12 +521,14 @@ class Order(Base, TimestampMixin):
     subtotal_paise: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     original_transcript: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     was_corrected: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
-    accepted_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
-    preparing_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
-    ready_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
-    served_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    accepted_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime(), nullable=True)
+    preparing_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime(), nullable=True)
+    ready_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime(), nullable=True)
+    served_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime(), nullable=True)
 
     items: Mapped[list["OrderItem"]] = relationship(back_populates="order", cascade="all, delete-orphan")
+
+    __table_args__ = (UniqueConstraint("session_id", "round_number", name="uq_order_session_round"),)
 
 
 class OrderItem(Base, TimestampMixin):
@@ -581,7 +588,7 @@ class KitchenTicket(Base, TimestampMixin):
     outlet_id: Mapped[str] = mapped_column(ForeignKey("outlets.id", ondelete="CASCADE"), index=True)
     status: Mapped[str] = mapped_column(String(30), default="NEW", nullable=False)
     printed_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    acknowledged_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    acknowledged_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime(), nullable=True)
 
 
 # ---------------------------------------------------------------------------
@@ -603,7 +610,7 @@ class ServiceRequest(Base, TimestampMixin):
     status: Mapped[str] = mapped_column(
         String(30), default="PENDING", nullable=False, index=True
     )  # PENDING, ACKNOWLEDGED, IN_PROGRESS, COMPLETED
-    completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime(), nullable=True)
 
 
 # ---------------------------------------------------------------------------
@@ -632,9 +639,13 @@ class Bill(Base, TimestampMixin):
         String(30), default="GENERATED", nullable=False, index=True
     )  # DRAFT, GENERATED, PAYMENT_PENDING, PARTIALLY_PAID, PAID, CANCELLED, REFUNDED
     split_count: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    is_stale: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    stale_reason: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    orders_fingerprint: Mapped[str] = mapped_column(String(64), default="", nullable=False)
     adjustment_reason: Mapped[str] = mapped_column(Text, default="", nullable=False)
     generated_by_user_id: Mapped[Optional[str]] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
-    paid_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    paid_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime(), nullable=True)
 
     items: Mapped[list["BillItem"]] = relationship(back_populates="bill", cascade="all, delete-orphan")
 
@@ -673,8 +684,10 @@ class Payment(Base, TimestampMixin):
     provider: Mapped[str] = mapped_column(String(40), default="simulator", nullable=False)
     is_simulated: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     external_txn_id: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    bill_version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    payload_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     cashier_user_id: Mapped[Optional[str]] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
-    verified_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    verified_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime(), nullable=True)
 
 
 class PaymentEvent(Base, TimestampMixin):
@@ -785,7 +798,7 @@ class PosIntegration(Base, TimestampMixin):
     provider: Mapped[str] = mapped_column(String(40), default="simulator", nullable=False)
     is_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     connection_status: Mapped[str] = mapped_column(String(30), default="SIMULATED_CONNECTED", nullable=False)
-    last_sync_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_sync_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime(), nullable=True)
     config: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
 
 

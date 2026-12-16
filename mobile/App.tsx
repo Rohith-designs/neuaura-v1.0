@@ -10,7 +10,11 @@ import {
   View,
 } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
-import { formatINR, mobileFetch } from './api';
+import { formatINR, mobileFetch, type ConsentStatus } from './src/api';
+
+function makeSubmissionKey(sessionId: string): string {
+  return `mob-${sessionId.slice(0, 8)}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
 
 export default function App() {
   const [apiUrl, setApiUrl] = useState('http://10.0.2.2:8000');
@@ -18,10 +22,13 @@ export default function App() {
   const [user, setUser] = useState<any>(null);
   const [tables, setTables] = useState<any[]>([]);
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
+  const [consentStatus, setConsentStatus] = useState<ConsentStatus>('PENDING');
   const [transcript, setTranscript] = useState(
     'Do chicken biryani, ek less spicy, ek bina onion ke, aur do fresh lime soda.'
   );
   const [draft, setDraft] = useState<any>(null);
+  const [confirmKey, setConfirmKey] = useState<string>('');
+  const [submitting, setSubmitting] = useState(false);
   const [orders, setOrders] = useState<any[]>([]);
 
   async function demoSignIn() {
@@ -64,12 +71,9 @@ export default function App() {
         apiUrl
       );
       setSelectedSessionId(sess.id);
-      await mobileFetch(
-        `/api/sessions/${sess.id}/consent`,
-        token,
-        { method: 'POST', body: JSON.stringify({ granted: true }) },
-        apiUrl
-      );
+      setConsentStatus((sess.consent_status as ConsentStatus) || 'PENDING');
+      setDraft(null);
+      setConfirmKey('');
       const ord = await mobileFetch(`/api/orders?session_id=${sess.id}`, token, {}, apiUrl);
       setOrders(ord);
     } catch (e: any) {
@@ -77,23 +81,52 @@ export default function App() {
     }
   }
 
-  async function extractOrder() {
+  async function updateConsent(granted: boolean) {
     if (!selectedSessionId) return;
     try {
       const res = await mobileFetch(
+        `/api/sessions/${selectedSessionId}/consent`,
+        token,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            granted,
+            method: granted ? 'mobile_waiter_prompt' : 'manual_fallback',
+          }),
+        },
+        apiUrl
+      );
+      setConsentStatus(res.consent_status as ConsentStatus);
+    } catch (e: any) {
+      Alert.alert('Consent Error', e.message);
+    }
+  }
+
+  async function extractOrder() {
+    if (!selectedSessionId) return;
+    try {
+      const source = consentStatus === 'GRANTED' ? 'manual' : 'manual';
+      const res = await mobileFetch(
         '/api/orders/extract',
         token,
-        { method: 'POST', body: JSON.stringify({ session_id: selectedSessionId, transcript, language: 'auto' }) },
+        {
+          method: 'POST',
+          body: JSON.stringify({ session_id: selectedSessionId, transcript, language: 'auto', source }),
+        },
         apiUrl
       );
       setDraft(res);
+      setConfirmKey(makeSubmissionKey(selectedSessionId));
     } catch (e: any) {
       Alert.alert('Extraction Error', e.message);
     }
   }
 
   async function confirmOrder() {
-    if (!selectedSessionId || !draft?.items?.length) return;
+    if (!selectedSessionId || !draft?.items?.length || submitting) return;
+    const key = confirmKey || makeSubmissionKey(selectedSessionId);
+    if (!confirmKey) setConfirmKey(key);
+    setSubmitting(true);
     try {
       const res = await mobileFetch(
         '/api/orders/confirm',
@@ -103,21 +136,27 @@ export default function App() {
           body: JSON.stringify({
             session_id: selectedSessionId,
             draft_id: draft.draft_id,
-            idempotency_key: `mob-${selectedSessionId}-${Date.now()}`,
+            idempotency_key: key,
             items: draft.items.map((it: any) => ({
               menu_item_id: it.menu_item_id,
               quantity: it.quantity,
               customizations: it.customizations,
+              notes: it.notes || '',
             })),
           }),
         },
         apiUrl
       );
       setDraft(null);
-      setOrders((prev) => [res.order, ...prev]);
+      setConfirmKey('');
+      if (!res.duplicate_prevented) {
+        setOrders((prev) => [res.order, ...prev]);
+      }
       Alert.alert('Sent to Kitchen', `${res.order.order_number} confirmed!`);
     } catch (e: any) {
       Alert.alert('Confirm Error', e.message);
+    } finally {
+      setSubmitting(false);
     }
   }
 
@@ -161,7 +200,27 @@ export default function App() {
 
             {selectedSessionId && (
               <View style={styles.card}>
-                <Text style={styles.title}>Voice / Transcript Order Capture</Text>
+                <Text style={styles.title}>Recording Consent ({consentStatus})</Text>
+                {consentStatus === 'PENDING' && (
+                  <View style={styles.consentRow}>
+                    <TouchableOpacity style={[styles.primaryBtn, { flex: 1 }]} onPress={() => updateConsent(true)}>
+                      <Text style={styles.btnText}>Allow Recording</Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity style={[styles.secondaryBtn, { flex: 1 }]} onPress={() => updateConsent(false)}>
+                      <Text style={styles.secondaryText}>Manual Ordering</Text>
+                    </TouchableOpacity>
+                  </View>
+                )}
+                {consentStatus === 'GRANTED' && (
+                  <TouchableOpacity style={styles.secondaryBtn} onPress={() => updateConsent(false)}>
+                    <Text style={styles.secondaryText}>Withdraw Recording Consent</Text>
+                  </TouchableOpacity>
+                )}
+                {consentStatus === 'REFUSED' && (
+                  <Text style={styles.label}>Manual ordering mode active. Voice recording disabled.</Text>
+                )}
+
+                <Text style={styles.title}>Order Capture (Manual / Transcript)</Text>
                 <TextInput
                   style={[styles.input, { minHeight: 68 }]}
                   multiline
@@ -226,6 +285,7 @@ const styles = StyleSheet.create({
   tableText: { fontWeight: '700', fontSize: 13, color: '#0F172A' },
   subText: { fontSize: 10, color: '#475569' },
   draftBox: { paddingTop: 8, borderTopWidth: 1, borderTopColor: '#E2E8F0', gap: 6 },
+  consentRow: { flexDirection: 'row', gap: 8 },
   itemLine: { fontSize: 13, color: '#0F172A' },
   total: { fontSize: 15, fontWeight: '700', color: '#0F766E', marginVertical: 4 },
 });

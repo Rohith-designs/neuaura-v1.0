@@ -11,14 +11,18 @@ TELUGU_RANGE = re.compile(r"[\u0C00-\u0C7F]")
 DEVANAGARI_RANGE = re.compile(r"[\u0900-\u097F]")
 
 ROMANIZED_TELUGU_MARKERS = {
-    "kavali", "bagundi", "baagundi", "konchem", "ayyindi", "anna", "ivvandi",
+    "kavali", "bagundi", "baagundi", "konchem", "koncham", "ayyindi", "anna", "ivvandi",
     "cheppandi", "entha", "tamarind", "kani", "kaani", "chala", "meeru", "nenu",
     "randi", "vellandi", "manchiga", "karam", "podi", "perugu", "neellu",
+    "oka", "okati", "rendu", "moodu", "nalugu", "aidu", "takkuva", "ekkuva",
+    "vaddu", "oddu", "lekunda", "ullipaya", "ullipayalu", "inkoka", "inko",
+    "inkokati", "maroka", "maro", "finalga", "kaadu", "kadu",
 }
 ROMANIZED_HINDI_MARKERS = {
-    "ek", "do", "teen", "char", "paanch", "bina", "aur", "bhaiya", "chahiye",
-    "le", "aao", "lao", "kitna", "bhai", "nahi", "thoda", "kam", "jyada",
-    "teekha", "meetha", "pani", "pyaaz", "pyaz", "achha", "accha", "bahut",
+    "ek", "do", "teen", "char", "chaar", "paanch", "panch", "bina", "aur", "bhaiya",
+    "chahiye", "le", "aao", "lao", "kitna", "bhai", "nahi", "thoda", "kam", "jyada",
+    "zyada", "teekha", "meetha", "pani", "pyaaz", "pyaz", "achha", "accha", "bahut",
+    "dena", "dijiye", "karo", "kardo", "hatado", "hatao", "dusra", "doosra",
 }
 
 PHRASE_TRANSLATIONS = {
@@ -119,39 +123,70 @@ TOKEN_GLOSSARY = {
         "నిమిషాల్లో": "minutes",
         "ఆర్డర్": "order",
         "మీ": "your",
+        "మాకు": "for us",
+        "తీసుకోండి": "please take",
+        "ఇవ్వండి": "please give",
+        "కావాలి": "needed",
+        "వద్దు": "no",
         "తక్కువ": "less",
+        "తక్కువగా": "less",
         "కారం": "spicy",
         "సర్వీస్": "service",
         "భోజనం": "food",
         "బాగుంది": "good",
         "కొంచెం": "a little",
+        "కాస్త": "a little",
         "ఆలస్యమైంది": "is late",
         "ఒక": "one",
         "ఒక్క": "one",
+        "ఒకటి": "one",
         "రెండు": "two",
         "మూడు": "three",
+        "నాలుగు": "four",
+        "ఐదు": "five",
+        "ఇంకొకటి": "another",
+        "ఇంకో": "another",
         "ప్లేట్": "plate",
+        "ప్లేట్లు": "plates",
+        "ఇడ్లీలు": "idlis",
         "ఇడ్లీ": "idli",
         "మసాలా": "masala",
+        "దోసలు": "dosas",
+        "దోసెలు": "dosas",
+        "దోశలు": "dosas",
+        "దోసలో": "in dosa",
+        "దోసాలో": "in dosa",
+        "దోశలో": "in dosa",
         "దోస": "dosa",
         "దోసా": "dosa",
-        "దోసలో": "dosa",
+        "చికెన్": "chicken",
+        "బిర్యానీలు": "biryanis",
+        "బిర్యానీ": "biryani",
         "లో": "in",
         "ఆనియన్స్": "onions",
         "ఉల్లిపాయలు": "onions",
-        "కొంచెం": "little",
-        "తక్కువ": "less",
-        "తగ్గించ": "less",
-        "వేయండి": "make",
-        "వద్దు": "no",
+        "ఉల్లిపాయలతో": "with onions",
         "లేకుండా": "without",
+        "వేయండి": "put",
         "ఎక్స్ట్రా": "extra",
+        "ఎక్కువ": "extra",
+        "నిమ్మకాయ": "lemon",
         "లెమన్": "lemon",
+        "లస్సీలు": "lassis",
         "లస్సీ": "lassi",
+        "కాఫీ": "coffee",
         "ఫైనల్గా": "finally",
         "చివరిగా": "finally",
         "మొత్తంగా": "finally",
         "అండ్": "and",
+        "మరియు": "and",
+        "ఒక": "one",
+        "एक": "one", "दो": "two", "तीन": "three", "चार": "four", "पांच": "five", "पाँच": "five",
+        "पनीर": "paneer", "बटर": "butter", "मसाला": "masala", "नान": "naan",
+        "चिकन": "chicken", "बिरयानी": "biryani", "लस्सी": "lassi", "डोसा": "dosa",
+        "इडली": "idli", "और": "and", "बिना": "without", "प्याज": "onions", "प्याज़": "onions",
+        "कम": "less", "ज्यादा": "extra", "ज़्यादा": "extra", "तीखा": "spicy",
+        "दीजिए": "please give", "चाहिए": "needed", "हटाओ": "remove", "कैंसल": "cancel",
     },
     "hi": {
         "hello": "नमस्ते", "two": "दो", "one": "एक", "three": "तीन",
@@ -194,40 +229,98 @@ def _sarvam_lang_code(code: str) -> str:
     return mapping.get(base, "en-IN")
 
 
+def _translate_telugu_clause_to_en(clause: str) -> str:
+    """Translate a single Telugu/mixed clause while preserving per-clause quantities and customizations."""
+    c = clause.strip()
+    if not c:
+        return ""
+    qty_map = [
+        (r"(?:ఒక|ఒక్క|ఒకటి)", "one"),
+        (r"రెండు", "two"),
+        (r"మూడు", "three"),
+        (r"నాలుగు", "four"),
+        (r"ఐదు", "five"),
+    ]
+    qty_word = ""
+    for pat, word in qty_map:
+        if re.search(pat, c):
+            qty_word = word
+            break
+    if not qty_word:
+        m_num = re.search(r"\b([1-9][0-9]?)\b", c)
+        if m_num:
+            qty_word = m_num.group(1)
+
+    has_plate = bool(re.search(r"ప్లేట్(?:లు)?", c))
+    in_loc = bool(re.search(r"(?:దోస|దోసా|దోశ|బిర్యానీ|ఇడ్లీ)లో", c))
+
+    dish = ""
+    if "మసాలా" in c and re.search(r"దో[సశ]ా?ె?(?:లు|లో)?", c):
+        dish = "masala dosa"
+    elif "ఆనియన్" in c and re.search(r"దో[సశ]ా?ె?(?:లు|లో)?", c):
+        dish = "onion dosa"
+    elif re.search(r"దో[సశ]ా?ె?(?:లు|లో)?", c):
+        dish = "dosa"
+    elif "ఇడ్లీ" in c:
+        dish = "idli"
+    elif "లస్సీ" in c:
+        dish = "sweet lassi" if ("తీపి" in c or "sweet" in c.lower()) else "lassi"
+    elif "కాఫీ" in c:
+        dish = "coffee"
+    elif "చికెన్" in c and "బిర్యానీ" in c:
+        dish = "chicken biryani"
+    elif "మటన్" in c and "బిర్యానీ" in c:
+        dish = "mutton biryani"
+    elif "వెజ్" in c and "బిర్యానీ" in c:
+        dish = "veg biryani"
+    elif "బిర్యానీ" in c:
+        dish = "biryani"
+
+    mods: list[str] = []
+    if re.search(r"ఆనియన్|ఉల్లిపాయ", c):
+        if re.search(r"వద్దు|లేకుండా", c):
+            mods.append("no onions")
+        elif re.search(r"తక్కువ|కాస్త|కొంచెం|takkuva", c):
+            mods.append("less onions")
+        elif re.search(r"ఎక్స్ట్రా|ఎక్కువ|ekkuva", c):
+            mods.append("extra onions")
+    if re.search(r"ఎక్స్ట్రా|ఎక్కువ", c) and re.search(r"లెమన్|నిమ్మ", c):
+        mods.append("extra lemon")
+    if re.search(r"తక్కువ|కొంచెం", c) and "కారం" in c:
+        mods.append("less spicy")
+    elif re.search(r"ఎక్కువ|ఎక్స్ట్రా", c) and "కారం" in c:
+        mods.append("extra spicy")
+
+    if dish:
+        parts: list[str] = []
+        if in_loc and not qty_word:
+            parts.append(f"in {dish}")
+        else:
+            prefix = f"{qty_word} " if qty_word else ""
+            unit = "plates " if (has_plate and qty_word and qty_word != "one") else ("plate " if has_plate else "")
+            parts.append(f"{prefix}{unit}{dish}".strip())
+        parts.extend(mods)
+        return ", ".join(parts)
+
+    if mods:
+        prefix = f"{qty_word} " if qty_word else ("another " if "ఇంకొకటి" in c else "")
+        return f"{prefix}{', '.join(mods)}".strip()
+    return ""
+
+
 def _deterministic_translate(text: str, source_language: str, target_language: str) -> str:
     norm = re.sub(r"\s+", " ", text.strip().lower()).rstrip(".!?")
     target_base = target_language.split("-")[0].lower()
 
-    if source_language.split("-")[0].lower() == "te" and target_base == "en":
-        normalized: list[str] = []
-        quantity = "one"
-        if "రెండు" in text or "2" in text:
-            quantity = "two"
-        elif "మూడు" in text or "3" in text:
-            quantity = "three"
-        normalized_items: list[str] = []
-        if "మసాలా" in text and "దోస" in text:
-            parts = [f"{quantity} masala dosa"]
-            if re.search(r"ఆనియన్స్|ఆనియన్|ఉల్లిపాయ", text) and re.search(r"తక్కువ|కాస్త|కొంచెం|takkuva", text):
-                parts.append("less onions")
-            if re.search(r"వద్దు|లేకుండా", text):
-                parts.append("no onions")
-            if re.search(r"ఎక్స్ట్రా|ఎక్కువ", text) and re.search(r"లెమన్|నిమ్మ", text):
-                parts.append("extra lemon")
-            normalized_items.append(", ".join(parts))
-        if "ఇడ్లీ" in text:
-            normalized_items.append("one idli")
-        if "లస్సీ" in text:
-            normalized_items.append("one sweet lassi" if "తీపి" in text or "sweet" in text.lower() else "one lassi")
-        if "కాఫీ" in text:
-            normalized_items.append("one coffee")
-        if "బిర్యానీ" in text:
-            normalized_items.append(f"{quantity} biryani")
-        if normalized_items:
-            return ", and ".join(normalized_items)
-
     if norm in PHRASE_TRANSLATIONS and target_base in PHRASE_TRANSLATIONS[norm]:
         return PHRASE_TRANSLATIONS[norm][target_base]
+
+    if source_language.split("-")[0].lower() == "te" and target_base == "en":
+        # Clause-by-clause translation preserves per-dish quantities and per-line customizations
+        subclauses = [s.strip() for s in re.split(r"[,.;!?।\n]+|\s+(?:అండ్|మరియు|and)\s+", text) if s.strip()]
+        translated_clauses = [t for t in (_translate_telugu_clause_to_en(sc) for sc in subclauses) if t]
+        if translated_clauses and len(translated_clauses) == len(subclauses):
+            return ", ".join(translated_clauses)
 
     if source_language.split("-")[0].lower() == target_base and source_language in ("en", "te", "hi"):
         return text

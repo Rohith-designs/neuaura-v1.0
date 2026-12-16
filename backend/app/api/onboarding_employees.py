@@ -9,7 +9,7 @@ from app.authentication.security import (
     record_audit_log,
     require_roles,
 )
-from app.database.session import get_db, utcnow
+from app.database.session import get_db, iso_utc, utcnow
 from app.models import (
     AiInsight,
     AudioProcessingEvent,
@@ -404,8 +404,8 @@ async def list_shifts(current_user: User = Depends(get_current_user), db: AsyncS
             "id": s.id,
             "employee_id": s.employee_id,
             "status": s.status,
-            "started_at": s.started_at.isoformat(),
-            "ended_at": s.ended_at.isoformat() if s.ended_at else None,
+            "started_at": iso_utc(s.started_at),
+            "ended_at": iso_utc(s.ended_at),
             "notes": s.notes,
         }
         for s in shifts
@@ -423,14 +423,14 @@ async def start_shift(current_user: User = Depends(get_current_user), db: AsyncS
         await db.execute(select(Shift).where(Shift.employee_id == emp.id, Shift.status == "ACTIVE"))
     ).scalar_one_or_none()
     if active_shift:
-        return {"id": active_shift.id, "status": "ACTIVE", "started_at": active_shift.started_at.isoformat()}
+        return {"id": active_shift.id, "status": "ACTIVE", "started_at": iso_utc(active_shift.started_at)}
 
     shift = Shift(restaurant_id=rest_id, outlet_id=emp.outlet_id, employee_id=emp.id, status="ACTIVE")
     emp.is_on_duty = True
     db.add(shift)
     await record_audit_log(db, action="SHIFT_STARTED", resource_type="shift", resource_id=shift.id, actor=current_user)
     await db.commit()
-    return {"id": shift.id, "status": "ACTIVE", "started_at": shift.started_at.isoformat()}
+    return {"id": shift.id, "status": "ACTIVE", "started_at": iso_utc(shift.started_at)}
 
 
 @router.post("/shifts/end")
@@ -476,7 +476,7 @@ async def get_audit_logs(
             "resource_type": l.resource_type,
             "resource_id": l.resource_id,
             "details": l.details,
-            "created_at": l.created_at.isoformat(),
+            "created_at": iso_utc(l.created_at),
         }
         for l in logs
     ]

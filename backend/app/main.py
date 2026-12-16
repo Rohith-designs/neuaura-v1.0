@@ -18,6 +18,7 @@ from app.api import (
     websockets,
 )
 from app.config import get_settings
+from app.database.schema_sync import ensure_v1_1_schema
 from app.database.seed import seed_database
 from app.database.session import AsyncSessionLocal, Base, async_engine
 from app.realtime.ws_manager import ws_manager
@@ -31,15 +32,17 @@ UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
 async def lifespan(_app: FastAPI):
     async with async_engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
-    async with AsyncSessionLocal() as session:
-        await seed_database(session)
+        await conn.run_sync(ensure_v1_1_schema)
+    if settings.is_demo_mode or settings.APP_ENV.lower() != "production":
+        async with AsyncSessionLocal() as session:
+            await seed_database(session)
     yield
 
 
 app = FastAPI(
-    title="NEUAURA V1.0 Platform API",
+    title="NEUAURA V1.1 Platform API",
     description="AI-powered wearable restaurant service and intelligence platform",
-    version="1.0.0",
+    version="1.1.0",
     lifespan=lifespan,
 )
 
@@ -70,7 +73,7 @@ async def health_check():
     return {
         "status": "ok",
         "product": "NEUAURA",
-        "version": "1.0.0",
+        "version": "1.1.0",
         "mode": settings.NEUAURA_MODE,
         "currency": settings.DEFAULT_CURRENCY,
         "timezone": settings.DEFAULT_TIMEZONE,

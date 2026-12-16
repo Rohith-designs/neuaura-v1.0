@@ -22,7 +22,7 @@ from app.ai.sentiment.analyzer import analyze_feedback_sentiment
 from app.ai.translation.provider import detect_language, translate_text
 from app.authentication.security import enforce_restaurant_scope, get_current_user, require_roles
 from app.config import get_settings
-from app.database.session import get_db, utcnow
+from app.database.session import ensure_utc, get_db, iso_utc, utcnow
 from app.models import (
     AudioProcessingEvent,
     Bill,
@@ -93,20 +93,28 @@ async def _persist_feedback(
         detected = scoring["ratings"]
         category = detected[0]["category"] if len(detected)==1 else "overall_experience"
     if scoring["ratings"]:
-        prior = {a["category"]:a for a in analysis["aspects"]}
-        aspects = []
+        prior_by_cat = {a["category"]: a for a in analysis["aspects"]}
+        aspects = list(analysis["aspects"])
         for row in scoring["ratings"]:
             cat, score = row["category"], row["score"]
-            aspects.append(dict(category=cat, supporting_text=row["evidence"],
-                related_item=prior.get(cat,{}).get("related_item"),
-                sentiment="positive" if score>=4 else "negative" if score<=2 else "neutral"))
-        aspects.extend(a for cat,a in prior.items() if cat != "overall_experience"
-                       and not any(v['category']==cat for v in aspects))
-        analysis["aspects"]=aspects
-        labels={a["sentiment"] for a in aspects}
-        mixed="mixed" in labels or {"negative","positive"}.issubset(labels)
-        analysis["overall_sentiment"]="mixed" if mixed else "negative" if "negative" in labels else "positive" if "positive" in labels else "neutral"
-        analysis["requires_manager_review"]=mixed or "negative" in labels
+            existing = prior_by_cat.get(cat)
+            if not existing:
+                aspects.append(
+                    dict(
+                        category=cat,
+                        supporting_text=row["evidence"],
+                        related_item=None,
+                        sentiment="positive" if score >= 4 else "negative" if score <= 2 else "neutral",
+                    )
+                )
+        analysis["aspects"] = aspects
+        labels = {a["sentiment"] for a in aspects}
+        neg_labels = labels & {"negative", "needs_improvement"}
+        mixed = "mixed" in labels or (bool(neg_labels) and "positive" in labels)
+        analysis["overall_sentiment"] = (
+            "mixed" if mixed else "negative" if neg_labels else "positive" if "positive" in labels else "neutral"
+        )
+        analysis["requires_manager_review"] = mixed or bool(neg_labels)
 
     fb = Feedback(
         restaurant_id=restaurant_id,
@@ -147,6 +155,12 @@ async def _persist_feedback(
     db.add(sent_res)
     await db.commit()
 
+    rating_source = (
+        "customer"
+        if (scoring.get("source") == "customer" or (rating is not None and capture_method == "QR"))
+        else ("manual" if rating is not None else ("estimated" if scoring.get("source") == "estimated" else "unrated"))
+    )
+
     payload = {
         "id": fb.id,
         "session_id": fb.session_id,
@@ -156,13 +170,14 @@ async def _persist_feedback(
         "translated_text": fb.translated_text,
         "translation_error": analysis.get("translation_error"),
         "rating": fb.rating,
+        "rating_source": rating_source,
         "scoring": scoring,
         "skipped": fb.skipped,
         "overall_sentiment": sent_res.overall_sentiment,
         "requires_manager_review": sent_res.requires_manager_review,
         "measured_kitchen_delay_detected": sent_res.measured_kitchen_delay_detected,
         "aspects": analysis["aspects"],
-        "created_at": fb.created_at.isoformat(),
+        "created_at": iso_utc(fb.created_at),
     }
     await ws_manager.broadcast("management", "FEEDBACK_SUBMITTED", payload, restaurant_id=restaurant_id)
     return payload
@@ -304,55 +319,67 @@ async def submit_public_feedback(token: str, payload: FeedbackSubmitRequest, db:
 
 
 @router.get("/feedback")
-async def list_feedback(current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+async def list_feedback(
+    outlet_id: Optional[str] = None,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
     rest_id = enforce_restaurant_scope(current_user, None)
-    fbs = list(
-        (
-            await db.execute(
-                select(Feedback)
-                .where(Feedback.restaurant_id == rest_id)
-                .options(selectinload(Feedback.scoring), selectinload(Feedback.aspects), selectinload(Feedback.sentiment_result))
-                .order_by(Feedback.created_at.desc())
-            )
-        )
-        .scalars()
-        .all()
+    stmt = (
+        select(Feedback)
+        .where(Feedback.restaurant_id == rest_id)
+        .options(selectinload(Feedback.scoring), selectinload(Feedback.aspects), selectinload(Feedback.sentiment_result))
+        .order_by(Feedback.created_at.desc())
     )
-    return [
-        {
-            "id": f.id,
-            "session_id": f.session_id,
-            "capture_method": f.capture_method,
-            "language": f.language,
-            "original_text": f.original_text,
-            "translated_text": f.translated_text,
-            "rating": f.rating,
-            "scoring": f.scoring.data if f.scoring else None,
-            "category": f.category,
-            "skipped": f.skipped,
-            "overall_sentiment": (
-                f.sentiment_result.manager_override_sentiment or f.sentiment_result.overall_sentiment
-                if f.sentiment_result
-                else "neutral"
-            ),
-            "requires_manager_review": f.sentiment_result.requires_manager_review if f.sentiment_result else False,
-            "manager_reviewed": f.sentiment_result.manager_reviewed if f.sentiment_result else False,
-            "measured_kitchen_delay_detected": (
-                f.sentiment_result.measured_kitchen_delay_detected if f.sentiment_result else False
-            ),
-            "aspects": [
-                {
-                    "category": a.category,
-                    "sentiment": a.sentiment,
-                    "related_item": a.related_item,
-                    "supporting_text": a.supporting_text,
-                }
-                for a in f.aspects
-            ],
-            "created_at": f.created_at.isoformat(),
-        }
-        for f in fbs
-    ]
+    if outlet_id:
+        stmt = stmt.where(Feedback.outlet_id == outlet_id)
+    fbs = list((await db.execute(stmt)).scalars().all())
+    out = []
+    for f in fbs:
+        scoring_data = f.scoring.data if f.scoring else None
+        if f.rating is not None:
+            rating_source = "customer" if (f.capture_method == "QR" or (scoring_data and scoring_data.get("source") == "customer")) else "manual"
+        elif scoring_data and scoring_data.get("source") == "estimated" and scoring_data.get("score") is not None:
+            rating_source = "estimated"
+        else:
+            rating_source = "unrated"
+        out.append(
+            {
+                "id": f.id,
+                "outlet_id": f.outlet_id,
+                "session_id": f.session_id,
+                "capture_method": f.capture_method,
+                "language": f.language,
+                "original_text": f.original_text,
+                "translated_text": f.translated_text,
+                "rating": f.rating,
+                "rating_source": rating_source,
+                "scoring": scoring_data,
+                "category": f.category,
+                "skipped": f.skipped,
+                "overall_sentiment": (
+                    f.sentiment_result.manager_override_sentiment or f.sentiment_result.overall_sentiment
+                    if f.sentiment_result
+                    else "neutral"
+                ),
+                "requires_manager_review": f.sentiment_result.requires_manager_review if f.sentiment_result else False,
+                "manager_reviewed": f.sentiment_result.manager_reviewed if f.sentiment_result else False,
+                "measured_kitchen_delay_detected": (
+                    f.sentiment_result.measured_kitchen_delay_detected if f.sentiment_result else False
+                ),
+                "aspects": [
+                    {
+                        "category": a.category,
+                        "sentiment": a.sentiment,
+                        "related_item": a.related_item,
+                        "supporting_text": a.supporting_text,
+                    }
+                    for a in f.aspects
+                ],
+                "created_at": iso_utc(f.created_at),
+            }
+        )
+    return out
 
 
 @router.patch("/feedback/{feedback_id}/override-sentiment")
@@ -384,6 +411,44 @@ def _as_utc(dt: datetime) -> datetime:
     return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt
 
 
+from app.services.order_billing import compute_order_subtotal_paise, is_item_billable, is_order_billable
+
+
+def _compute_order_timings(orders: list[Order]) -> dict:
+    accept_mins = [
+        max(0.0, (ensure_utc(o.accepted_at) - ensure_utc(o.created_at)).total_seconds() / 60.0)
+        for o in orders
+        if o.accepted_at and o.created_at
+    ]
+    prep_mins = []
+    for o in orders:
+        start_prep = o.accepted_at or o.preparing_at
+        if o.ready_at and start_prep:
+            prep_mins.append(max(0.0, (ensure_utc(o.ready_at) - ensure_utc(start_prep)).total_seconds() / 60.0))
+    serve_mins = [
+        max(0.0, (ensure_utc(o.served_at) - ensure_utc(o.ready_at)).total_seconds() / 60.0)
+        for o in orders
+        if o.served_at and o.ready_at
+    ]
+    fulfillment_mins = [
+        max(0.0, (ensure_utc(o.served_at) - ensure_utc(o.created_at)).total_seconds() / 60.0)
+        for o in orders
+        if o.served_at and o.created_at
+    ]
+    return {
+        "order_acceptance_time_minutes": round(sum(accept_mins) / len(accept_mins), 2) if accept_mins else 0.0,
+        "kitchen_preparation_time_minutes": round(sum(prep_mins) / len(prep_mins), 2) if prep_mins else 0.0,
+        "serving_time_minutes": round(sum(serve_mins) / len(serve_mins), 2) if serve_mins else 0.0,
+        "total_fulfillment_time_minutes": round(sum(fulfillment_mins) / len(fulfillment_mins), 2) if fulfillment_mins else 0.0,
+        "sample_sizes": {
+            "accepted": len(accept_mins),
+            "prepared": len(prep_mins),
+            "served": len(serve_mins),
+            "fulfilled": len(fulfillment_mins),
+        },
+    }
+
+
 @router.get("/analytics/overview")
 async def analytics_overview(
     days: int = 1,
@@ -400,6 +465,9 @@ async def analytics_overview(
     bill_q = select(Bill).where(Bill.restaurant_id == rest_id, Bill.created_at >= since)
     pay_q = select(Payment).where(Payment.restaurant_id == rest_id, Payment.created_at >= since)
     fb_q = select(Feedback).where(Feedback.restaurant_id == rest_id, Feedback.created_at >= since).options(selectinload(Feedback.sentiment_result))
+    table_q = select(RestaurantTable).where(RestaurantTable.restaurant_id == rest_id, RestaurantTable.is_active == True)  # noqa: E712
+    dev_q = select(Device).where(Device.restaurant_id == rest_id)
+    waiter_q = select(User).where(User.restaurant_id == rest_id, User.role == "waiter", User.is_active == True)  # noqa: E712
 
     if outlet_id:
         sess_q = sess_q.where(ServiceSession.outlet_id == outlet_id)
@@ -408,6 +476,9 @@ async def analytics_overview(
         bill_q = bill_q.where(Bill.outlet_id == outlet_id)
         pay_q = pay_q.where(Payment.outlet_id == outlet_id)
         fb_q = fb_q.where(Feedback.outlet_id == outlet_id)
+        table_q = table_q.where(RestaurantTable.outlet_id == outlet_id)
+        dev_q = dev_q.where(Device.outlet_id == outlet_id)
+        waiter_q = waiter_q.where(User.outlet_id == outlet_id)
 
     sessions = list((await db.execute(sess_q)).scalars().all())
     orders = list((await db.execute(order_q)).scalars().all())
@@ -415,9 +486,9 @@ async def analytics_overview(
     bills = list((await db.execute(bill_q)).scalars().all())
     payments = list((await db.execute(pay_q)).scalars().all())
     feedbacks = list((await db.execute(fb_q)).scalars().all())
-    tables = list((await db.execute(select(RestaurantTable).where(RestaurantTable.restaurant_id == rest_id))).scalars().all())
-    devices = list((await db.execute(select(Device).where(Device.restaurant_id == rest_id))).scalars().all())
-    users = list((await db.execute(select(User).where(User.restaurant_id == rest_id, User.role == "waiter", User.is_active == True))).scalars().all())  # noqa: E712
+    tables = list((await db.execute(table_q)).scalars().all())
+    devices = list((await db.execute(dev_q)).scalars().all())
+    users = list((await db.execute(waiter_q)).scalars().all())
 
     settled_payments = [p for p in payments if p.status == "SUCCEEDED"]
     settled_sales_paise = sum(p.amount_paise for p in settled_payments)
@@ -427,18 +498,14 @@ async def analytics_overview(
     active_sessions = [s for s in sessions if s.status == "ACTIVE"]
     customers_served = sum(s.customer_count for s in closed_sessions) or sum(s.customer_count for s in active_sessions)
 
-    valid_orders = [o for o in orders if o.status not in ("CANCELLED", "REJECTED")]
-    avg_order_value_paise = (sum(o.subtotal_paise for o in valid_orders) // len(valid_orders)) if valid_orders else 0
+    valid_orders = [o for o in orders if is_order_billable(o)]
+    avg_order_value_paise = (sum(compute_order_subtotal_paise(o) for o in valid_orders) // len(valid_orders)) if valid_orders else 0
 
-    prep_durations = [
-        (o.ready_at - o.created_at).total_seconds() / 60.0
-        for o in valid_orders
-        if o.ready_at and o.created_at
-    ]
-    avg_prep_minutes = round(sum(prep_durations) / len(prep_durations), 1) if prep_durations else 0.0
+    timings = _compute_order_timings(valid_orders)
+    avg_prep_minutes = round(timings["kitchen_preparation_time_minutes"], 1)
 
     service_durations = [
-        (s.ended_at - s.started_at).total_seconds() / 60.0
+        (ensure_utc(s.ended_at) - ensure_utc(s.started_at)).total_seconds() / 60.0
         for s in closed_sessions
         if s.ended_at and s.started_at
     ]
@@ -447,14 +514,17 @@ async def analytics_overview(
     dish_counts = Counter()
     for o in valid_orders:
         for it in o.items:
-            if it.prep_status not in ("CANCELLED", "UNAVAILABLE"):
+            if is_item_billable(it):
                 dish_counts[it.item_name] += it.quantity
 
     sentiment_dist = Counter()
+    pending_review_count = 0
     for f in feedbacks:
         if not f.skipped and f.sentiment_result:
             eff = f.sentiment_result.manager_override_sentiment or f.sentiment_result.overall_sentiment
             sentiment_dist[eff] += 1
+            if f.sentiment_result.requires_manager_review and not f.sentiment_result.manager_reviewed:
+                pending_review_count += 1
 
     connected_devices = sum(1 for d in devices if d.connection_status in ("CONNECTED", "RECORDING", "TRANSMITTING", "PROCESSING"))
 
@@ -472,31 +542,38 @@ async def analytics_overview(
         "connected_wearables": connected_devices,
         "total_wearables": len(devices),
         "avg_prep_time_minutes": avg_prep_minutes,
+        "timings": timings,
         "avg_service_duration_minutes": avg_service_minutes,
         "pending_balance_paise": pending_balance_paise,
         "unique_payment_records": len(settled_payments),
         "delayed_orders_count": sum(1 for o in valid_orders if o.is_delayed),
         "feedback_distribution": dict(sentiment_dist),
         "mixed_feedback_count": sentiment_dist.get("mixed", 0),
+        "pending_review_count": pending_review_count,
         "popular_dishes": [{"item_name": name, "quantity": qty} for name, qty in dish_counts.most_common(10)],
     }
 
 
 @router.get("/analytics/sales")
-async def analytics_sales(days: int = 30, current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+async def analytics_sales(
+    days: int = 30,
+    outlet_id: Optional[str] = None,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
     rest_id = enforce_restaurant_scope(current_user, None)
     since = _window_start(days)
-    payments = list(
-        (await db.execute(select(Payment).where(Payment.restaurant_id == rest_id, Payment.created_at >= since, Payment.status == "SUCCEEDED")))
-        .scalars()
-        .all()
-    )
-    bills = list((await db.execute(select(Bill).where(Bill.restaurant_id == rest_id, Bill.created_at >= since))).scalars().all())
-    orders = list(
-        (await db.execute(select(Order).where(Order.restaurant_id == rest_id, Order.created_at >= since).options(selectinload(Order.items))))
-        .scalars()
-        .all()
-    )
+    pay_q = select(Payment).where(Payment.restaurant_id == rest_id, Payment.created_at >= since, Payment.status == "SUCCEEDED")
+    bill_q = select(Bill).where(Bill.restaurant_id == rest_id, Bill.created_at >= since)
+    order_q = select(Order).where(Order.restaurant_id == rest_id, Order.created_at >= since).options(selectinload(Order.items))
+    if outlet_id:
+        pay_q = pay_q.where(Payment.outlet_id == outlet_id)
+        bill_q = bill_q.where(Bill.outlet_id == outlet_id)
+        order_q = order_q.where(Order.outlet_id == outlet_id)
+
+    payments = list((await db.execute(pay_q)).scalars().all())
+    bills = list((await db.execute(bill_q)).scalars().all())
+    orders = list((await db.execute(order_q)).scalars().all())
     menu_items = list((await db.execute(select(MenuItem).where(MenuItem.restaurant_id == rest_id))).scalars().all())
     cats = list((await db.execute(select(MenuCategory).where(MenuCategory.restaurant_id == rest_id))).scalars().all())
     cat_map = {c.id: c.name for c in cats}
@@ -512,16 +589,18 @@ async def analytics_sales(days: int = 30, current_user: User = Depends(get_curre
     rev_by_dish = defaultdict(int)
     peak_hours = Counter()
     for o in orders:
-        if o.status in ("CANCELLED", "REJECTED"):
+        if not is_order_billable(o):
             continue
         peak_hours[o.created_at.strftime("%H:00")] += 1
         for it in o.items:
-            if it.prep_status not in ("CANCELLED", "UNAVAILABLE"):
+            if is_item_billable(it):
                 rev_by_cat[item_cat.get(it.menu_item_id, "Other")] += it.line_total_paise
                 rev_by_dish[it.item_name] += it.line_total_paise
 
     return {
         "total_settled_paise": sum(p.amount_paise for p in payments),
+        "total_billed_paise": sum(b.total_paise for b in bills),
+        "total_outstanding_paise": sum(b.remaining_paise for b in bills),
         "average_bill_paise": (sum(b.total_paise for b in bills) // len(bills)) if bills else 0,
         "total_discounts_paise": sum(b.discount_paise for b in bills),
         "payment_methods": [{"method": k, "amount_paise": v} for k, v in by_method.items()],
@@ -535,22 +614,26 @@ async def analytics_sales(days: int = 30, current_user: User = Depends(get_curre
 
 
 @router.get("/analytics/menu")
-async def analytics_menu(days: int = 30, current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+async def analytics_menu(
+    days: int = 30,
+    outlet_id: Optional[str] = None,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
     rest_id = enforce_restaurant_scope(current_user, None)
     since = _window_start(days)
-    orders = list(
-        (await db.execute(select(Order).where(Order.restaurant_id == rest_id, Order.created_at >= since).options(selectinload(Order.items))))
-        .scalars()
-        .all()
-    )
+    order_q = select(Order).where(Order.restaurant_id == rest_id, Order.created_at >= since).options(selectinload(Order.items))
+    if outlet_id:
+        order_q = order_q.where(Order.outlet_id == outlet_id)
+    orders = list((await db.execute(order_q)).scalars().all())
     menu_items = list((await db.execute(select(MenuItem).where(MenuItem.restaurant_id == rest_id))).scalars().all())
     qty_by_item = Counter()
     cust_counts = Counter()
     for o in orders:
-        if o.status in ("CANCELLED", "REJECTED"):
+        if not is_order_billable(o):
             continue
         for it in o.items:
-            if it.prep_status not in ("CANCELLED", "UNAVAILABLE"):
+            if is_item_billable(it):
                 qty_by_item[it.item_name] += it.quantity
                 for c in it.customizations:
                     cust_counts[c] += 1
@@ -564,21 +647,41 @@ async def analytics_menu(days: int = 30, current_user: User = Depends(get_curren
 
 
 @router.get("/analytics/service")
-async def analytics_service(days: int = 30, current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+async def analytics_service(
+    days: int = 30,
+    outlet_id: Optional[str] = None,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
     rest_id = enforce_restaurant_scope(current_user, None)
     since = _window_start(days)
-    orders = list((await db.execute(select(Order).where(Order.restaurant_id == rest_id, Order.created_at >= since))).scalars().all())
-    reqs = list((await db.execute(select(ServiceRequest).where(ServiceRequest.restaurant_id == rest_id, ServiceRequest.created_at >= since))).scalars().all())
+    order_q = select(Order).where(Order.restaurant_id == rest_id, Order.created_at >= since)
+    req_q = select(ServiceRequest).where(ServiceRequest.restaurant_id == rest_id, ServiceRequest.created_at >= since)
+    if outlet_id:
+        order_q = order_q.where(Order.outlet_id == outlet_id)
+        req_q = req_q.where(ServiceRequest.outlet_id == outlet_id)
+    orders = list((await db.execute(order_q)).scalars().all())
+    reqs = list((await db.execute(req_q)).scalars().all())
 
-    accept_mins = [(o.accepted_at - o.created_at).total_seconds() / 60 for o in orders if o.accepted_at]
-    prep_mins = [(o.ready_at - o.accepted_at).total_seconds() / 60 for o in orders if o.ready_at and o.accepted_at]
-    serve_mins = [(o.served_at - o.ready_at).total_seconds() / 60 for o in orders if o.served_at and o.ready_at]
-    req_mins = [(r.completed_at - r.created_at).total_seconds() / 60 for r in reqs if r.completed_at]
+    timings = _compute_order_timings(orders)
+    req_mins = [
+        max(0.0, (ensure_utc(r.completed_at) - ensure_utc(r.created_at)).total_seconds() / 60.0)
+        for r in reqs
+        if r.completed_at and r.created_at
+    ]
 
     return {
-        "avg_accept_minutes": round(sum(accept_mins) / len(accept_mins), 2) if accept_mins else 0.0,
-        "avg_prep_minutes": round(sum(prep_mins) / len(prep_mins), 2) if prep_mins else 0.0,
-        "avg_ready_to_served_minutes": round(sum(serve_mins) / len(serve_mins), 2) if serve_mins else 0.0,
+        "avg_accept_minutes": timings["order_acceptance_time_minutes"],
+        "avg_prep_minutes": timings["kitchen_preparation_time_minutes"],
+        "avg_ready_to_served_minutes": timings["serving_time_minutes"],
+        "avg_total_fulfillment_minutes": timings["total_fulfillment_time_minutes"],
+        "timing_definitions": {
+            "order_acceptance_time": "Order creation to kitchen acceptance",
+            "kitchen_preparation_time": "Kitchen acceptance to food readiness",
+            "serving_time": "Food readiness to served",
+            "total_order_fulfillment_time": "Order creation to served",
+        },
+        "timing_sample_sizes": timings["sample_sizes"],
         "delayed_orders": sum(1 for o in orders if o.is_delayed),
         "rejected_orders": sum(1 for o in orders if o.status == "REJECTED"),
         "cancelled_orders": sum(1 for o in orders if o.status == "CANCELLED"),
@@ -588,49 +691,84 @@ async def analytics_service(days: int = 30, current_user: User = Depends(get_cur
 
 
 @router.get("/analytics/feedback")
-async def analytics_feedback(days: int = 30, current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+async def analytics_feedback(
+    days: int = 30,
+    outlet_id: Optional[str] = None,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
     rest_id = enforce_restaurant_scope(current_user, None)
     since = _window_start(days)
-    fbs = list(
-        (
-            await db.execute(
-                select(Feedback)
-                .where(Feedback.restaurant_id == rest_id, Feedback.created_at >= since)
-                .options(selectinload(Feedback.scoring), selectinload(Feedback.aspects), selectinload(Feedback.sentiment_result))
-            )
-        )
-        .scalars()
-        .all()
+    fb_q = (
+        select(Feedback)
+        .where(Feedback.restaurant_id == rest_id, Feedback.created_at >= since)
+        .options(selectinload(Feedback.scoring), selectinload(Feedback.aspects), selectinload(Feedback.sentiment_result))
     )
+    if outlet_id:
+        fb_q = fb_q.where(Feedback.outlet_id == outlet_id)
+    fbs = list((await db.execute(fb_q)).scalars().all())
     sentiment_counts = Counter()
     lang_counts = Counter()
     aspect_negatives = Counter()
-    ratings = [f.rating for f in fbs if f.rating is not None]
+    aspect_breakdown: dict[str, Counter] = defaultdict(Counter)
+    customer_ratings: list[int] = []
+    estimated_ratings: list[int] = []
+    pending_review_count = 0
+
     for f in fbs:
         lang_counts[f.language] += 1
-        if f.sentiment_result:
+        scoring_data = f.scoring.data if f.scoring else None
+        if f.rating is not None:
+            customer_ratings.append(f.rating)
+        elif scoring_data and scoring_data.get("source") == "estimated" and scoring_data.get("score") is not None:
+            estimated_ratings.append(int(scoring_data["score"]))
+
+        if not f.skipped and f.sentiment_result:
             eff = f.sentiment_result.manager_override_sentiment or f.sentiment_result.overall_sentiment
             sentiment_counts[eff] += 1
+            if f.sentiment_result.requires_manager_review and not f.sentiment_result.manager_reviewed:
+                pending_review_count += 1
         for a in f.aspects:
-            if a.sentiment == "negative":
+            aspect_breakdown[a.category][a.sentiment] += 1
+            if a.sentiment in ("negative", "needs_improvement"):
                 aspect_negatives[a.category] += 1
 
     return {
         "total_feedback": len(fbs),
+        "analyzed_feedback": sum(1 for f in fbs if not f.skipped),
+        "pending_review_count": pending_review_count,
         "sentiment_distribution": dict(sentiment_counts),
         "language_distribution": dict(lang_counts),
+        "aspect_breakdown": {cat: dict(cnt) for cat, cnt in aspect_breakdown.items()},
         "frequent_complaints": [{"category": k, "count": v} for k, v in aspect_negatives.most_common()],
-        "average_rating": round(sum(ratings) / len(ratings), 2) if ratings else None,
+        "average_rating": round(sum(customer_ratings) / len(customer_ratings), 2) if customer_ratings else None,
+        "customer_average_rating": round(sum(customer_ratings) / len(customer_ratings), 2) if customer_ratings else None,
+        "customer_rating_count": len(customer_ratings),
+        "estimated_average_rating": round(sum(estimated_ratings) / len(estimated_ratings), 2) if estimated_ratings else None,
+        "estimated_rating_count": len(estimated_ratings),
     }
 
 
 @router.get("/analytics/employees")
-async def analytics_employees(current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+async def analytics_employees(
+    outlet_id: Optional[str] = None,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
     rest_id = enforce_restaurant_scope(current_user, None)
-    waiters = list((await db.execute(select(User).where(User.restaurant_id == rest_id, User.role == "waiter"))).scalars().all())
-    orders = list((await db.execute(select(Order).where(Order.restaurant_id == rest_id))).scalars().all())
-    sessions = list((await db.execute(select(ServiceSession).where(ServiceSession.restaurant_id == rest_id))).scalars().all())
-    reqs = list((await db.execute(select(ServiceRequest).where(ServiceRequest.restaurant_id == rest_id))).scalars().all())
+    w_q = select(User).where(User.restaurant_id == rest_id, User.role == "waiter")
+    o_q = select(Order).where(Order.restaurant_id == rest_id)
+    s_q = select(ServiceSession).where(ServiceSession.restaurant_id == rest_id)
+    r_q = select(ServiceRequest).where(ServiceRequest.restaurant_id == rest_id)
+    if outlet_id:
+        w_q = w_q.where(User.outlet_id == outlet_id)
+        o_q = o_q.where(Order.outlet_id == outlet_id)
+        s_q = s_q.where(ServiceSession.outlet_id == outlet_id)
+        r_q = r_q.where(ServiceRequest.outlet_id == outlet_id)
+    waiters = list((await db.execute(w_q)).scalars().all())
+    orders = list((await db.execute(o_q)).scalars().all())
+    sessions = list((await db.execute(s_q)).scalars().all())
+    reqs = list((await db.execute(r_q)).scalars().all())
 
     rows = []
     for w in waiters:
@@ -651,10 +789,20 @@ async def analytics_employees(current_user: User = Depends(get_current_user), db
 
 
 @router.get("/analytics/devices")
-async def analytics_devices(current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+async def analytics_devices(
+    outlet_id: Optional[str] = None,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
     rest_id = enforce_restaurant_scope(current_user, None)
-    devices = list((await db.execute(select(Device).where(Device.restaurant_id == rest_id))).scalars().all())
+    d_q = select(Device).where(Device.restaurant_id == rest_id)
+    if outlet_id:
+        d_q = d_q.where(Device.outlet_id == outlet_id)
+    devices = list((await db.execute(d_q)).scalars().all())
+    dev_ids = {d.id for d in devices}
     events = list((await db.execute(select(DeviceEvent).where(DeviceEvent.restaurant_id == rest_id))).scalars().all())
+    if outlet_id:
+        events = [e for e in events if e.device_id in dev_ids]
     audio_events = list((await db.execute(select(AudioProcessingEvent).where(AudioProcessingEvent.restaurant_id == rest_id))).scalars().all())
 
     latencies = [a.processing_latency_ms for a in audio_events if a.processing_latency_ms > 0]
@@ -688,18 +836,21 @@ async def analytics_insights(
 
 
 @router.get("/reports/export.csv")
-async def export_sales_csv(current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+async def export_sales_csv(
+    outlet_id: Optional[str] = None,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
     rest_id = enforce_restaurant_scope(current_user, None)
-    orders = list(
-        (await db.execute(select(Order).where(Order.restaurant_id == rest_id).order_by(Order.created_at.desc())))
-        .scalars()
-        .all()
-    )
+    order_q = select(Order).where(Order.restaurant_id == rest_id).order_by(Order.created_at.desc())
+    if outlet_id:
+        order_q = order_q.where(Order.outlet_id == outlet_id)
+    orders = list((await db.execute(order_q)).scalars().all())
     buf = io.StringIO()
     writer = csv.writer(buf)
     writer.writerow(["Order Number", "Status", "Round", "Subtotal INR", "Delayed", "Created At"])
     for o in orders:
-        writer.writerow([o.order_number, o.status, o.round_number, f"{o.subtotal_paise / 100:.2f}", o.is_delayed, o.created_at.isoformat()])
+        writer.writerow([o.order_number, o.status, o.round_number, f"{o.subtotal_paise / 100:.2f}", o.is_delayed, iso_utc(o.created_at)])
     buf.seek(0)
     return StreamingResponse(
         iter([buf.getvalue()]),
@@ -709,9 +860,13 @@ async def export_sales_csv(current_user: User = Depends(get_current_user), db: A
 
 
 @router.get("/reports/daily.pdf")
-async def export_daily_pdf(current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+async def export_daily_pdf(
+    outlet_id: Optional[str] = None,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
     rest_id = enforce_restaurant_scope(current_user, None)
-    overview = await analytics_overview(days=1, current_user=current_user, db=db)
+    overview = await analytics_overview(days=1, outlet_id=outlet_id, current_user=current_user, db=db)
     rest = (await db.execute(select(Restaurant).where(Restaurant.id == rest_id))).scalar_one()
 
     buf = io.BytesIO()

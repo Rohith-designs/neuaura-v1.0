@@ -1,10 +1,15 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { CheckCircle2, Download, IndianRupee, Receipt, RefreshCw, ShieldCheck } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Download, IndianRupee, Lock, Receipt, RefreshCw, ShieldCheck } from 'lucide-react';
 import { apiFetch, downloadProtectedFile } from '../services/api';
 import { useWebSocketChannel } from '../hooks/useWebSocket';
 import { AppTopBar } from '../components/AppTopBar';
 import { formatINR, type Bill, type TableInfo } from '../types';
+
+function makePaymentKey(billId: string) {
+  const uid = globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  return `pay-${billId.slice(0, 8)}-${uid}`;
+}
 
 export function CashierApp() {
   const qc = useQueryClient();
@@ -13,6 +18,10 @@ export function CashierApp() {
   const [payMethod, setPayMethod] = useState<'UPI' | 'CASH' | 'CARD'>('UPI');
   const [payAmountRupees, setPayAmountRupees] = useState('');
   const [simOutcome, setSimOutcome] = useState<'SUCCEEDED' | 'PENDING' | 'FAILED' | 'TIMEOUT'>('SUCCEEDED');
+  const [paymentIdemKey, setPaymentIdemKey] = useState('');
+  const [submittingPay, setSubmittingPay] = useState(false);
+  const [closingSession, setClosingSession] = useState(false);
+  const payLockRef = useRef(false);
   const [banner, setBanner] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   const tablesQ = useQuery({ queryKey: ['tables'], queryFn: () => apiFetch<TableInfo[]>('/api/tables') });
@@ -34,8 +43,16 @@ export function CashierApp() {
     if (selectedSessionId) {
       return bills.find((b) => b.session_id === selectedSessionId) || null;
     }
-    return bills.find((b) => b.status !== 'PAID') || bills[0] || null;
+    return bills.find((b) => b.status !== 'PAID' || b.is_stale) || bills[0] || null;
   }, [billsQ.data, selectedSessionId]);
+
+  useEffect(() => {
+    if (selectedBill) {
+      setPaymentIdemKey(makePaymentKey(selectedBill.id));
+    } else {
+      setPaymentIdemKey('');
+    }
+  }, [selectedBill?.id, selectedBill?.version, payMethod, payAmountRupees]);
 
   async function handleGenerateBill(sessionId: string) {
     try {
@@ -45,22 +62,34 @@ export function CashierApp() {
       });
       setSelectedSessionId(sessionId);
       setPayAmountRupees(String(bill.remaining_paise / 100));
+      setPaymentIdemKey(makePaymentKey(bill.id));
       await qc.invalidateQueries({ queryKey: ['bills'] });
       await qc.invalidateQueries({ queryKey: ['tables'] });
-      setBanner({ type: 'success', text: `Generated ${bill.bill_number} for ${formatINR(bill.total_paise)}.` });
+      setBanner({
+        type: 'success',
+        text: `Generated ${bill.bill_number} (v${bill.version}) for ${formatINR(bill.total_paise)}. Remaining: ${formatINR(bill.remaining_paise)}.`,
+      });
     } catch (err: any) {
       setBanner({ type: 'error', text: err.message });
     }
   }
 
   async function handleRecordPayment() {
-    if (!selectedBill) return;
+    if (!selectedBill || payLockRef.current) return;
+    if (selectedBill.is_stale) {
+      setBanner({ type: 'error', text: 'Bill is outdated. Click Regenerate Bill before collecting payment.' });
+      return;
+    }
     const rupees = parseFloat(payAmountRupees);
     if (!Number.isFinite(rupees) || rupees <= 0) {
       setBanner({ type: 'error', text: 'Enter a valid payment amount in INR.' });
       return;
     }
     const amountPaise = Math.round(rupees * 100);
+    const key = paymentIdemKey || makePaymentKey(selectedBill.id);
+    if (!paymentIdemKey) setPaymentIdemKey(key);
+    payLockRef.current = true;
+    setSubmittingPay(true);
     try {
       const res = await apiFetch('/api/payments', {
         method: 'POST',
@@ -68,10 +97,12 @@ export function CashierApp() {
           bill_id: selectedBill.id,
           method: payMethod,
           amount_paise: amountPaise,
-          idempotency_key: `cashier-${selectedBill.id}-${payMethod}-${amountPaise}-${Date.now()}`,
+          bill_version: selectedBill.version,
+          idempotency_key: key,
           simulate_outcome: simOutcome,
         }),
       });
+      setPaymentIdemKey(makePaymentKey(selectedBill.id));
       await qc.invalidateQueries({ queryKey: ['bills'] });
       await qc.invalidateQueries({ queryKey: ['tables'] });
       await qc.invalidateQueries({ queryKey: ['pos-status'] });
@@ -84,15 +115,37 @@ export function CashierApp() {
       });
     } catch (err: any) {
       setBanner({ type: 'error', text: err.message });
+      await qc.invalidateQueries({ queryKey: ['bills'] });
+    } finally {
+      payLockRef.current = false;
+      setSubmittingPay(false);
     }
   }
 
   async function handleCloseSession(sessionId: string) {
+    if (closingSession) return;
+    setClosingSession(true);
     try {
       await apiFetch(`/api/sessions/${sessionId}/close`, { method: 'POST' });
       await qc.invalidateQueries({ queryKey: ['tables'] });
       await qc.invalidateQueries({ queryKey: ['bills'] });
       setBanner({ type: 'success', text: 'Table session reconciled and closed!' });
+    } catch (err: any) {
+      setBanner({ type: 'error', text: err.message });
+    } finally {
+      setClosingSession(false);
+    }
+  }
+
+  async function handleCancelEmptySession(sessionId: string) {
+    try {
+      await apiFetch(`/api/sessions/${sessionId}/cancel`, {
+        method: 'POST',
+        body: JSON.stringify({ allow_empty: true, reason: 'EMPTY_SESSION_CANCELLED' }),
+      });
+      await qc.invalidateQueries({ queryKey: ['tables'] });
+      await qc.invalidateQueries({ queryKey: ['bills'] });
+      setBanner({ type: 'success', text: 'Empty table session closed cleanly.' });
     } catch (err: any) {
       setBanner({ type: 'error', text: err.message });
     }
@@ -149,20 +202,37 @@ export function CashierApp() {
                       className="p-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-page)] flex items-center justify-between gap-2"
                     >
                       <div>
-                        <div className="font-semibold text-sm">
-                          Table {t.table_number} <span className="text-xs font-normal text-[var(--text-muted)]">({t.status})</span>
+                        <div className="font-semibold text-sm flex items-center gap-2">
+                          <span>Table {t.table_number}</span>
+                          <span className="text-xs font-normal text-[var(--text-muted)]">({t.status})</span>
+                          {t.active_session?.bill_is_stale && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-700 dark:text-amber-300 font-semibold">
+                              BILL OUTDATED
+                            </span>
+                          )}
                         </div>
                         <div className="text-xs text-[var(--text-muted)]">
                           {t.active_session?.active_order_count} order(s) · Running: {formatINR(t.active_session?.current_bill_paise || 0)}
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => t.active_session && handleGenerateBill(t.active_session.id)}
-                        className="px-3 py-1.5 rounded-lg bg-[#0F766E] text-white text-xs font-medium shrink-0"
-                      >
-                        Generate / Refresh Bill
-                      </button>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {t.active_session && t.active_session.active_order_count === 0 && (
+                          <button
+                            type="button"
+                            onClick={() => t.active_session && handleCancelEmptySession(t.active_session.id)}
+                            className="px-2.5 py-1.5 rounded-lg border border-[var(--border-subtle)] text-xs font-medium"
+                          >
+                            Close Empty
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => t.active_session && handleGenerateBill(t.active_session.id)}
+                          className="px-3 py-1.5 rounded-lg bg-[#0F766E] text-white text-xs font-medium"
+                        >
+                          {t.active_session?.bill_id ? 'Refresh Bill' : 'Generate Bill'}
+                        </button>
+                      </div>
                     </div>
                   ))}
                 </div>
@@ -189,14 +259,23 @@ export function CashierApp() {
                     }`}
                   >
                     <div>
-                      <div className="font-semibold text-sm">{b.bill_number} · Table {b.table_number}</div>
+                      <div className="font-semibold text-sm">
+                        {b.bill_number} · v{b.version || 1} · Table {b.table_number}
+                      </div>
                       <div className="text-xs text-[var(--text-muted)]">
                         Total {formatINR(b.total_paise)} · Remaining {formatINR(b.remaining_paise)}
                       </div>
                     </div>
-                    <span className="text-[11px] px-2 py-0.5 rounded-full bg-[var(--bg-secondary)] font-semibold">
-                      {b.status}
-                    </span>
+                    <div className="flex items-center gap-1.5">
+                      {b.is_stale && (
+                        <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-amber-500/20 text-amber-700 dark:text-amber-300 font-semibold">
+                          STALE
+                        </span>
+                      )}
+                      <span className="text-[11px] px-2 py-0.5 rounded-full bg-[var(--bg-secondary)] font-semibold">
+                        {b.status}
+                      </span>
+                    </div>
                   </button>
                 ))
               )}
@@ -213,12 +292,20 @@ export function CashierApp() {
               <>
                 <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-subtle)] pb-3">
                   <div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-2 flex-wrap">
                       <Receipt className="w-5 h-5 text-[#0F766E]" aria-hidden="true" />
                       <h2 className="text-lg font-bold m-0">{selectedBill.bill_number}</h2>
+                      <span className="text-xs px-2 py-0.5 rounded-full bg-[var(--bg-secondary)] font-mono font-semibold">
+                        v{selectedBill.version || 1}
+                      </span>
                       <span className="text-xs px-2 py-0.5 rounded-full bg-[var(--bg-secondary)] font-semibold">
                         {selectedBill.status}
                       </span>
+                      {selectedBill.session_status === 'CLOSED' && (
+                        <span className="text-xs px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 font-semibold inline-flex items-center gap-1">
+                          <Lock className="w-3 h-3" aria-hidden="true" /> Session Closed
+                        </span>
+                      )}
                     </div>
                     <p className="text-xs text-[var(--text-muted)] mt-0.5">
                       Table {selectedBill.table_number} · Split count: {selectedBill.split_count}
@@ -232,17 +319,45 @@ export function CashierApp() {
                     >
                       <Download className="w-3.5 h-3.5" aria-hidden="true" /> PDF Receipt
                     </button>
-                    {selectedBill.remaining_paise === 0 && (
+                    {selectedBill.session_status !== 'CLOSED' &&
+                      !selectedBill.is_stale &&
+                      selectedBill.remaining_paise === 0 &&
+                      selectedBill.status === 'PAID' && (
+                        <button
+                          type="button"
+                          disabled={closingSession}
+                          onClick={() => handleCloseSession(selectedBill.session_id)}
+                          className="px-3 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
+                        >
+                          <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
+                          {closingSession ? 'Closing…' : 'Close Session'}
+                        </button>
+                      )}
+                  </div>
+                </div>
+
+                {selectedBill.is_stale && (
+                  <div
+                    role="alert"
+                    className="rounded-xl border border-amber-500/50 bg-amber-500/10 p-3 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-800 dark:text-amber-200"
+                  >
+                    <div className="flex items-center gap-2">
+                      <AlertTriangle className="w-4 h-4 shrink-0" aria-hidden="true" />
+                      <span>
+                        <strong>Bill Outdated:</strong> {selectedBill.stale_reason || 'Orders changed after this bill was generated.'} Regenerate before taking payment or closing.
+                      </span>
+                    </div>
+                    {selectedBill.session_status !== 'CLOSED' && (
                       <button
                         type="button"
-                        onClick={() => handleCloseSession(selectedBill.session_id)}
-                        className="px-3 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+                        onClick={() => handleGenerateBill(selectedBill.session_id)}
+                        className="px-3 py-1.5 rounded-lg bg-amber-600 text-white font-semibold shrink-0"
                       >
-                        <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" /> Close Session
+                        Regenerate Bill
                       </button>
                     )}
                   </div>
-                </div>
+                )}
 
                 {/* Itemized Lines */}
                 <div className="table-wrapper">
@@ -298,7 +413,7 @@ export function CashierApp() {
                 </div>
 
                 {/* Payment Form (Supports Split Payments) */}
-                {selectedBill.remaining_paise > 0 && (
+                {selectedBill.remaining_paise > 0 && !selectedBill.is_stale && selectedBill.session_status !== 'CLOSED' && (
                   <div className="p-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-page)] space-y-3">
                     <div className="flex items-center justify-between">
                       <h3 className="text-sm font-semibold m-0 flex items-center gap-1.5">
@@ -352,10 +467,11 @@ export function CashierApp() {
                     <div className="flex flex-wrap gap-2">
                       <button
                         type="button"
+                        disabled={submittingPay}
                         onClick={handleRecordPayment}
-                        className="px-4 py-2.5 rounded-xl bg-[#0F766E] hover:bg-[#0d655e] text-white text-sm font-semibold"
+                        className="px-4 py-2.5 rounded-xl bg-[#0F766E] hover:bg-[#0d655e] text-white text-sm font-semibold disabled:opacity-50"
                       >
-                        Process {payMethod} Payment
+                        {submittingPay ? 'Processing…' : `Process ${payMethod} Payment`}
                       </button>
                       <button
                         type="button"
@@ -397,11 +513,21 @@ export function CashierApp() {
                             <button
                               type="button"
                               onClick={async () => {
-                                await apiFetch('/api/payments/verify', {
-                                  method: 'POST',
-                                  body: JSON.stringify({ payment_id: p.id, outcome: 'SUCCEEDED' }),
-                                });
-                                qc.invalidateQueries({ queryKey: ['bills'] });
+                                try {
+                                  const res = await apiFetch('/api/payments/verify', {
+                                    method: 'POST',
+                                    body: JSON.stringify({ payment_id: p.id, outcome: 'SUCCEEDED' }),
+                                  });
+                                  await qc.invalidateQueries({ queryKey: ['bills'] });
+                                  await qc.invalidateQueries({ queryKey: ['tables'] });
+                                  setPayAmountRupees(String(res.bill.remaining_paise / 100));
+                                  setBanner({
+                                    type: 'success',
+                                    text: `Payment ${p.payment_reference} verified as SUCCEEDED. Remaining: ${formatINR(res.bill.remaining_paise)}`,
+                                  });
+                                } catch (err: any) {
+                                  setBanner({ type: 'error', text: err.message });
+                                }
                               }}
                               className="px-2 py-1 rounded bg-[#0F766E] text-white inline-flex items-center gap-1"
                             >

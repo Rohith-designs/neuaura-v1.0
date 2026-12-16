@@ -11,12 +11,16 @@ export interface WsMessage {
 export function useWebSocketChannel(
   channel: string,
   onMessage?: (msg: WsMessage) => void,
-  extraQuery = ''
+  extraQuery = '',
+  onReconnect?: () => void
 ) {
   const token = useAuthStore((s) => s.token);
   const [status, setStatus] = useState<'connecting' | 'connected' | 'disconnected'>('connecting');
   const handlerRef = useRef(onMessage);
   handlerRef.current = onMessage;
+  const reconnectRef = useRef(onReconnect);
+  reconnectRef.current = onReconnect;
+  const hasConnectedOnce = useRef(false);
   const wsRef = useRef<WebSocket | null>(null);
 
   useEffect(() => {
@@ -42,6 +46,10 @@ export function useWebSocketChannel(
         if (!active) return;
         retryMs = 1000;
         setStatus('connected');
+        if (hasConnectedOnce.current) {
+          reconnectRef.current?.();
+        }
+        hasConnectedOnce.current = true;
       };
 
       ws.onmessage = (evt) => {
