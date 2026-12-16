@@ -1,0 +1,50 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+backend/.pylibs/
+
+# Database & local data
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
+*.sqlite
+*.sqlite3
+backend/tmp_audio/
+backend/uploads/
+frontend/node_modules/
+
+# Node & Frontend
+node_modules/
+frontend/dist/
+frontend/.vite/
+mobile/node_modules/
+mobile/.expo/
+mobile/dist/
+
+# Environment & Secrets
+.env
+.env.local
+.env.*.local
+
+# Firmware build outputs
+firmware/build/
+firmware/sdkconfig
+firmware/sdkconfig.old
+
+# Logs & Test artifacts
+*.log
+playwright-report/
+test-results/
+coverage/
+*.tsbuildinfo
+.DS_Store
+Thumbs.db
+
+# Independent nested repository, not part of NEUAURA
+/rea/

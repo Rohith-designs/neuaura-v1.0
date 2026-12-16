@@ -1,0 +1,83 @@
+[
+  {
+    "id": "sc-hindi-eng-biryani",
+    "label": "Hindi + English Order (Acceptance Scenario)",
+    "language": "hi-en",
+    "speaker": "customer",
+    "transcript": "Do chicken biryani, ek less spicy, ek bina onion ke, aur do fresh lime soda.",
+    "expected_intent": "PLACE_ORDER",
+    "notes": "Tests split customizations on identical menu items and ₹660 subtotal."
+  },
+  {
+    "id": "sc-telugu-eng-biryani",
+    "label": "Telugu + English Mixed Order",
+    "language": "te-en",
+    "speaker": "customer",
+    "transcript": "Anna, two chicken biryanis kavali, one less spicy, one without onions and two fresh lime sodas.",
+    "expected_intent": "PLACE_ORDER",
+    "notes": "Tests Telugu-English code-mixed order extraction."
+  },
+  {
+    "id": "sc-correction",
+    "label": "Order Quantity Correction",
+    "language": "en",
+    "speaker": "customer",
+    "transcript": "Give me three chicken biryanis. Actually make it two, and one garlic naan.",
+    "expected_intent": "PLACE_ORDER",
+    "notes": "Tests mid-utterance quantity correction (final Chicken Biryani qty = 2)."
+  },
+  {
+    "id": "sc-ambiguous",
+    "label": "Ambiguous Biryani Request",
+    "language": "en",
+    "speaker": "customer",
+    "transcript": "One biryani please.",
+    "expected_intent": "PLACE_ORDER",
+    "notes": "Must ask clarification between Chicken, Mutton, Veg, Egg, Paneer Biryani."
+  },
+  {
+    "id": "sc-unavailable",
+    "label": "Unavailable Dish Request",
+    "language": "en",
+    "speaker": "customer",
+    "transcript": "One fish biryani and two butter naan.",
+    "expected_intent": "PLACE_ORDER",
+    "notes": "Fish Biryani is marked unavailable; must flag unavailable item and keep Butter Naan."
+  },
+  {
+    "id": "sc-add-round",
+    "label": "Additional Round (Acceptance Step 13)",
+    "language": "en",
+    "speaker": "customer",
+    "transcript": "One more fresh lime soda please.",
+    "expected_intent": "ADD_ITEM",
+    "notes": "Adds 1 Fresh Lime Soda (₹80) as a second order round."
+  },
+  {
+    "id": "sc-service-water",
+    "label": "Service Request (Drinking Water & Spoons)",
+    "language": "te-en",
+    "speaker": "customer",
+    "transcript": "Konchem drinking water and extra spoons ivvandi.",
+    "expected_intent": "REQUEST_SERVICE",
+    "notes": "Creates a service request without adding food items."
+  },
+  {
+    "id": "sc-bill-request",
+    "label": "Bill Request",
+    "language": "hi-en",
+    "speaker": "customer",
+    "transcript": "Bhaiya bill le aao please.",
+    "expected_intent": "REQUEST_BILL",
+    "notes": "Triggers bill request workflow."
+  },
+  {
+    "id": "sc-feedback-mixed",
+    "label": "Mixed Telugu-English Feedback (Acceptance Step 15)",
+    "language": "te-en",
+    "speaker": "customer",
+    "transcript": "Biryani taste chala bagundi, kani service konchem late ayyindi.",
+    "expected_intent": "PROVIDE_FEEDBACK",
+    "notes": "Positive food_quality (Chicken Biryani), negative service_speed, overall mixed."
+  }
+]

@@ -1,0 +1,24 @@
+# NEUAURA V1.0 Build & Verification Status
+
+> **Verification note:** The table below records a broader platform verification snapshot and was not re-run as a whole during the waiter-specific audit. For the current waiter implementation status and test results, see [WAITER_BUILD_STATUS.md](./WAITER_BUILD_STATUS.md) and [WAITER_TEST_RESULTS.md](./WAITER_TEST_RESULTS.md). In particular, backend pytest could not be collected in the current Windows environment because Application Control blocked SQLAlchemy’s compiled extension.
+
+| # | Core Feature | Status | Key Source Files | Tests Executed | Actual Result | Pending Dependencies | Remaining Work |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| 1 | Customer voice capture (dual MEMS / mic) | Implemented and tested (browser mic & DSP) / Firmware uncompiled | `frontend/src/services/audioCapture.ts`, `firmware/audio/i2s_dual_mems.cpp`, `backend/app/ai/audio/processor.py` | `test_03` audio DSP test | Passed (16kHz dual-channel WAV processed) | Physical ESP32-S3 + ESP-IDF toolchain | Flash & benchmark physical hardware |
+| 2 | Multilingual speech recognition | Implemented and tested (Sarvam `saaras:v3` + manual/sample/browser) | `backend/app/ai/speech/provider.py`, `backend/app/api/ai_endpoints.py` | Live Sarvam STT + `test_02`, `test_03` | Passed (`saaras:v3` transcribed live Hindi WAV; deterministic suite passed) | Optional `faster-whisper` local model | None |
+| 3 | Automatic AI-powered order extraction | Implemented and tested (deterministic NLP) / External LLM optional | `backend/app/ai/extraction/engine.py`, `backend/app/api/orders_kitchen.py` | `test_02`, `test_03` | Passed (hi-en, te-en, Devanagari/Telugu customizations, corrections, ambiguity) | Optional `GEMINI_API_KEY` / `OPENAI_API_KEY` | Add LLM key if cloud extraction desired |
+| 4 | Waiter order review & confirmation | Implemented and tested | `frontend/src/waiter/WaiterApp.tsx`, `backend/app/api/orders_kitchen.py` | `test_02` + `npm run build` | Passed (idempotency & DB price grounding verified) | None | Playwright multi-tab browser test |
+| 5 | Real-time kitchen order transmission | Implemented and tested | `frontend/src/kitchen/KitchenApp.tsx`, `backend/app/realtime/ws_manager.py`, `backend/app/api/websockets.py` | `test_02`, `test_websocket_channels_and_binary_audio_ack` | Passed (`NEW→ACCEPTED→PREPARING→READY→SERVED` + wearable alert) | None | Multi-browser WebSocket E2E |
+| 6 | Two-way multilingual voice translation | Implemented and tested (Sarvam `mayura:v1` + `bulbul:v3` + browser TTS) | `backend/app/ai/translation/provider.py`, `backend/app/ai/speech/provider.py`, `frontend/src/waiter/WaiterApp.tsx` | Live Sarvam Translate + TTS roundtrip | Passed (`mayura:v1` & `bulbul:v3` returned live translations & WAV audio) | None | None |
+| 7 | Audio enhancement & noise suppression | Implemented and tested | `backend/app/ai/audio/processor.py`, `frontend/src/simulator/WearableSimulatorApp.tsx` | `test_03` | Passed (`rms_db_after < rms_db_before`, VAD segments, latency) | Optional native RNNoise library | Acoustic chamber benchmarking |
+| 8 | Customer feedback collection | Implemented and tested | `backend/app/api/feedback_analytics.py`, `frontend/src/feedback/PublicFeedbackPage.tsx` | `test_02` | Passed (voice/manual + post-session QR token verified) | None | None |
+| 9 | Automatic billing & POS integration | Implemented and tested (internal engine + POS simulator) | `backend/app/api/billing_payments.py`, `frontend/src/cashier/CashierApp.tsx` | `test_02` | Passed (₹740 multi-round bill, PDF receipt, UPI+Cash split, idempotency) | Live POS / Payment gateway credentials | Vendor webhook integration |
+| 10 | Customer sentiment analysis | Implemented and tested | `backend/app/ai/sentiment/analyzer.py`, `frontend/src/management/ManagementApp.tsx` | `test_02` | Passed (`mixed` sentiment + aspect extraction verified) | None | Additional regional slang corpus |
+| 11 | Business analytics & AI insights | Implemented and tested | `backend/app/api/feedback_analytics.py`, `backend/app/ai/insights/generator.py`, `frontend/src/management/ManagementApp.tsx` | `test_02` | Passed (all 8 KPI assertions & restart persistence verified) | None | None |
+
+## Verification Summary
+- Backend `pytest`: 4/4 passed (`test_01_health_and_menu_seed`, `test_02_complete_20_step_acceptance_workflow`, `test_03_nlp_edge_cases_and_rbac_and_audio_dsp`, `test_websocket_channels_and_binary_audio_ack`)
+- Frontend `vitest`: 2/2 passed (`src/App.test.tsx`)
+- Frontend production build (`tsc -b && vite build`): succeeded (`frontend/dist/`)
+- Live FastAPI probe (`uvicorn app.main:app`): `/api/health` returned HTTP 200 OK
+- Pending external items: Physical ESP32-S3 flashing with ESP-IDF, live Sarvam AI / Gemini / OpenAI API verification (requires API keys), and live third-party POS / payment gateway webhooks.

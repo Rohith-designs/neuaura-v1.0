@@ -1,0 +1,12 @@
+{
+  "expo": {
+    "name": "NEUAURA Waiter",
+    "slug": "neuaura-waiter",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "android": {
+      "package": "com.neuaura.waiter",
+      "permissions": ["RECORD_AUDIO", "VIBRATE"]
+    }
+  }
+}

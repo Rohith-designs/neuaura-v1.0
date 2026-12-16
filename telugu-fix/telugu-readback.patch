@@ -1,0 +1,361 @@
+diff --git a/backend/app/ai/extraction/engine.py b/backend/app/ai/extraction/engine.py
+index a6ea458..cf96f3e 100644
+--- a/backend/app/ai/extraction/engine.py
++++ b/backend/app/ai/extraction/engine.py
+@@ -1,5 +1,6 @@
+ import json
+ import re
++import unicodedata
+ from typing import Any, Optional
+ 
+ import httpx
+@@ -81,10 +82,78 @@ _REQUEST = re.compile(
+     r"coriander|mint|oil|cheese|curd|masala|sauce|mayo|mayonnaise|pepper|tomato(?:es)?|"
+     r"chutney|sambar|raita|paneer|carrot|coconut|gravy|ketchup|cream|spice|juice)\b", re.I
+ )
++
++# Speech recognition may emit Telugu combining marks and optional zero-width
++# joiners. Normalize a private parsing copy, never the customer's transcript.
++def _speech_text(text: str) -> str:
++    text = unicodedata.normalize("NFC", text.replace("\u200c", "").replace("\u200d", ""))
++    text = re.sub(r"[^\S\n]+", " ", text)
++    return re.sub(r"దో[సశ]ా?(?=లో|కి|కు|పై|మీద|[\s,.;!?।]|$)", "దోస", text)
++
++
++# Telugu speech often contains the English words "onions" and "lemon".
++_ONION = r"(?:ఆనియన్(?:స్|సు|లు)?|ఆనియన్లు|ఉల్లిపాయ(?:లు|ల్ని)?|ఉల్లి|onions?|ullipaya(?:lu)?)"
++_LEMON = r"(?:నిమ్మకాయ(?:లు)?|నిమ్మరసం|లెమన్|lemon|nimmakaya)"
++_LITTLE = r"\s*(?:(?:కొంచెం|కొంచము|కాస్త|konchem|koncham)\s*)?"
++_LESS = r"(?:తక్కువ(?:గా)?|తగ్గించి|తగ్గించండి|takkuva|thakkuva|less)"
++_EXTRA = r"(?:ఎక్కువ(?:గా)?|ఎక్స్ట్రా|ఎక్స్ ట్రా|extra|ekkuva)"
++CUSTOMIZATION_PATTERNS.extend([
++    (re.compile(rf"{_ONION}{_LITTLE}{_LESS}|{_LESS}\s*{_ONION}", re.I), "Less onions"),
++    (re.compile(rf"{_ONION}\s*(?:వద్దు|వేయొద్దు|లేకుండా|వేయకండి|vaddu|lekunda)", re.I), "No onions"),
++    (re.compile(rf"{_LEMON}{_LITTLE}{_EXTRA}|{_EXTRA}\s*{_LEMON}", re.I), "Extra lemon"),
++])
++
++_TE_FINAL = re.compile(
++    r"(?<![\w\u0c00-\u0c7f])(?:ఫైనల్?(?:\s*గా|\s*ఆర్డర్)?|"
++    r"చివర(?:ిగా|గా)|మొత్తంగా|final\s*gaa?)(?=$|[\s,:.!?।-])", re.I,
++)
++_TE_MORE = re.compile(
++    r"(?:ఇంకో(?:టి)?|ఇంకొక|ఇంకా\s*(?:ఒక|రెండు)|మరొక|మరో|అదనంగా|యాడ్|"
++    r"\b(?:inko|inkoka|maroka|maro)\b)", re.I,
++)
++_TE_AND = re.compile(r"(?<!\S)(?:అండ్|మరియు)(?=\s|$)")
++_TE_LOCATION = r"(?:లో|కి|కు|పై|మీద|lo|ki|meeda)"
++_TE_QUANTITY = r"(?:ఒక|ఒక్క|రెండు|మూడు|నాలుగు|ఐదు|[1-9]|[1-4][0-9]|50)"
++
++
++def _separate_telugu_references(text: str, aliases: list[tuple[str, MenuItem]]) -> str:
++    """Keep dish-specific clauses isolated even without punctuation from ASR."""
++    if not re.search(r"[\u0c00-\u0c7f]|\b(?:lo|ki|meeda)\b", text, re.I):
++        return text
++    text = _TE_AND.sub(", ", text)
++    text = re.sub(r"(?<!\S)(?=(?:ఇంకో|ఇంకొక|ఇంకా|మరొక|మరో)\s)", ", ", text)
++    lowered = text.casefold()
++    possible = list(dict.fromkeys(re.escape(alias) for alias, _ in aliases if alias in lowered))
++    if not possible:
++        return text
++    menu_phrase = "|".join(possible)
++    # Only split a quantity introducing a dish. Keep names like చికెన్ 65 intact.
++    quantities = re.compile(
++        rf"(?<!\S)(?={_TE_QUANTITY}(?:\s+ప్లేట్(?:లు)?)?\s+(?:{menu_phrase}))", re.I
++    )
++
++    def separate_qty(m):
++        if re.search(r"(?:ఇంకా|అదనంగా)\s+$", text[:m.start()]):
++            return ""
++        return ", " if text[:m.start()].strip(" ,") else ""
++
++    text = quantities.sub(separate_qty, text)
++    # Match the longest registered menu alias. E.g. మసాలా దోసలో → మసాలా దోస లో.
++    locations = re.compile(
++        rf"(?<!\S)({menu_phrase})\s*({_TE_LOCATION})(?=\s|[,.;!?।]|$)", re.I
++    )
++
++    def mark_target(m):
++        left = re.split(r"[,.;!?।\n]", text[:m.start()])[-1]
++        separator = ", " if _find_best_menu_matches(left, aliases) else ""
++        return separator + m[1] + " " + m[2]
++    return locations.sub(mark_target, text)
++
++
+ _RECAP = re.compile(
+     r"\b(?:finally\s*[,.:–-]?\s*(?:i(?:['’]m| am) telling you|to confirm|the order is|we(?:'ll| will) have)|"
+     r"(?:the |your |my |our )?final order(?: is)?|to (?:recap|confirm)(?: your order)?|"
+-    r"let me (?:read (?:it |that )?back|repeat (?:your |the )?order)|final ga|final ga cheptunna|"
++    r"let me (?:read (?:it |that )?back|repeat (?:your |the )?order)|"
+     r"ant mein order|aakhri order)\b|చివరిగా ఆర్డర్|आखिरी ऑर्डर", re.I
+ )
+ _ADD = re.compile(r"\b(?:one more|another|more|add|additional|aur ek|inkoka|inko|repeat that order)\b|మరొక|एक और", re.I)
+@@ -136,7 +205,25 @@ def _coalesce(lines: list[dict], lookup: dict) -> list[dict]:
+     return list(grouped.values())
+ 
+ 
+-def _recap_parts(text: str, menu: list[MenuItem]):
++def _recap_parts(text: str, menu: list[MenuItem], existing_items: Optional[list[dict]] = None):
++    # A Telugu "finally" can introduce a read-back OR the last addition.
++    # A new item alone is not evidence that an earlier order was cancelled.
++    text = _speech_text(text)
++    for cue in reversed(list(_TE_FINAL.finditer(text))):
++        before = text[:cue.start()].strip(' ,:.-')
++        suffix = text[cue.end():].strip(' ,:.-')
++        if not suffix or _TE_MORE.match(suffix) or _ADD.match(suffix) or re.search(
++            r"^(?:ఒక\s+)?[^,.;!?]+?\s+(?:కూడా|యాడ్|జోడించండి)(?:\s|$)", suffix
++        ):
++            return None
++        index = _build_alias_index(menu)
++        names_before = {m.id for _, m in _find_best_menu_matches(before, index)}
++        names_before.update(row["menu_item_id"] for row in existing_items or [])
++        names_after = {m.id for _, m in _find_best_menu_matches(suffix, index)}
++        if not names_after or (names_before and names_before.isdisjoint(names_after)):
++            return None
++        return before, suffix
++
+     # Require a clear recap cue and an actual list. "Finally add a lassi" is additive.
+     for match in reversed(list(_RECAP.finditer(text))):
+         suffix = text[match.end():].strip(' ,:.-')
+@@ -167,7 +254,7 @@ def _build_alias_index(menu_items: list[MenuItem]) -> list[tuple[str, MenuItem]]
+             if mname:
+                 candidates.add(mname.lower())
+         for cand in candidates:
+-            clean = cand.strip()
++            clean = _speech_text(cand.strip())
+             if len(clean) >= 2:
+                 pairs.append((clean, item))
+     # Sort longest aliases first so "chicken biryani" matches before "biryani"
+@@ -223,7 +310,7 @@ def deterministic_extract_order(
+     menu_items: list[MenuItem],
+     existing_items: Optional[list[dict[str, Any]]] = None,
+ ) -> dict:
+-    recap = _recap_parts(transcript, menu_items)
++    recap = _recap_parts(transcript, menu_items, existing_items)
+     if recap:
+         before, summary = recap
+         earlier = deterministic_extract_order(before, menu_items, existing_items)['items'] if before else existing_items or []
+@@ -253,7 +340,7 @@ def deterministic_extract_order(
+         final['requires_clarification'] = bool(final['clarification_questions'])
+         return final
+ 
+-    clean_text = transcript.strip()
++    clean_text = _speech_text(transcript.strip())
+     clean_text = re.sub(r'\blassi\s*,?\s*(?:preferably|make it)\s+sweet\b', 'sweet lassi', clean_text, flags=re.I)
+     lower = clean_text.lower()
+     existing_draft_items = [
+@@ -348,8 +435,11 @@ def deterministic_extract_order(
+             "notes": "Customer inquired about menu items.",
+         }
+ 
+-    # Split utterance into clauses on punctuation and conjunctions ("aur", "and", ",")
+-    clauses = [c.strip() for c in re.split(r"[,.;!?\n]+|\b(?:aur|and)\b", clean_text) if c.strip()]
++    # Keep targeting separate from addition. In "దోసలో ... అండ్ ఒక లస్సీ"
++    # the onion instruction belongs to the dosa even if lassi was last.
++    clean_text = _separate_telugu_references(clean_text, alias_index)
++    # Split utterance into clauses on punctuation and conjunctions.
++    clauses = [c.strip() for c in re.split(r"[,.;!?।\n]+|\b(?:aur|and)\b", clean_text) if c.strip()]
+ 
+     extracted_items = existing_draft_items
+     unavailable_items: list[dict] = []
+@@ -379,6 +469,38 @@ def deterministic_extract_order(
+         if re.search(r"\b(?:would you like|do you (?:want|need)|did you say|is that correct|how about)\b",clause,re.I):
+             continue
+         clause_matches = _find_best_menu_matches(clause, alias_index)
++        # A dish in the locative case ("in that dosa") refers to an
++        # existing ordered line. Never send its modifiers to the last drink.
++        location = next((
++            (alias, dish) for alias, dish in clause_matches
++            if re.search(rf"{re.escape(alias)}\s+{_TE_LOCATION}(?=\s|$)", clause, re.I)
++        ), None)
++        if location:
++            alias, dish = location
++            targets = [row for row in extracted_items if row["menu_item_id"] == dish.id]
++            # "In that dosa" may refer to a masala dosa even when the bare
++            # alias maps to Plain Dosa. Never guess between multiple lines.
++            target_name = dish.name
++            if alias.casefold() in {"దోస", "dosa"}:
++                target_name = "dosa"
++                targets = [row for row in extracted_items if "dosa" in row["item_name"].casefold().split()]
++                if len(targets) == 1:
++                    dish = items_by_id.get(targets[0]["menu_item_id"], dish)
++            requested = _extract_customizations(clause, [m.name for m in dish.modifiers])
++            qty = _extract_leading_qty(clause[:clause.casefold().find(alias.casefold())])
++            if requested and not qty and not _TE_MORE.search(clause):
++                if len(targets) == 1:
++                    target = targets[0]
++                    target["customizations"] = list(dict.fromkeys(target["customizations"] + requested))
++                    last_item_ref = dish
++                else:
++                    clarification_questions.append(
++                        f"Which {target_name} should have this request? {', '.join(requested)}"
++                    )
++                continue
++            if not qty and targets and not _TE_MORE.search(clause):
++                last_item_ref = dish
++                continue
+ 
+         if CANCEL_KEYWORDS.search(clause) and clause_matches:
+             for matched_phrase, item in clause_matches:
+@@ -453,7 +575,7 @@ def deterministic_extract_order(
+                         continue
+ 
+                 signature = (item.id, qty, tuple(custs))
+-                if previous_request == signature and not _ADD.search(clause):
++                if previous_request == signature and not (_ADD.search(clause) or _TE_MORE.search(clause)):
+                     clarification_questions.append(f"Repeated {item.name} counted once. Check quantity with guest.")
+                     continue
+                 previous_request = signature
+@@ -619,7 +741,7 @@ async def extract_order_from_transcript(
+     provider_used = "deterministic_menu_nlp"
+     extraction: Optional[dict] = None
+ 
+-    recap = _recap_parts(transcript, menu_items)
++    recap = _recap_parts(transcript, menu_items, existing_items)
+     if recap:
+         # Reconcile complete read-backs locally, independently of provider repetition.
+         extraction = deterministic_extract_order(transcript, menu_items, existing_items)
+diff --git a/backend/tests/test_telugu_readback.py b/backend/tests/test_telugu_readback.py
+new file mode 100644
+index 0000000..193b437
+--- /dev/null
++++ b/backend/tests/test_telugu_readback.py
+@@ -0,0 +1,139 @@
++"""Replay Telugu restaurant speech using the repository menu. No live API needed."""
++import json
++from pathlib import Path
++from types import SimpleNamespace as Row
++
++import pytest
++
++from app.ai.extraction.engine import deterministic_extract_order as extract
++
++
++SPOKEN = """చెప్పండి సార్ మీకు ఏం కావాలి? మాకు ఒక ప్లేట్ ఇడ్లీ తీసుకోండి మరియు ఒక మసాలా దోస. ఆ మసాలా దోసలో ఆనియన్స్ కొంచెం తక్కువ వేయండి అండ్ ఒక లస్సీ. ఓకే సార్ ఫైనల్గా ఒక మసాలా దోస, ఒక ప్లేట్ ఇడ్లీ, ఒక లస్సీ. మసాలా దోసలో కొంచెం ఆనియన్స్ తక్కువ. ఓకే అంతే కదా సార్? యా అంతే థ్యాంక్ యూ సార్."""
++
++
++@pytest.fixture(scope="module")
++def menu():
++    fixture = Path(__file__).resolve().parents[2] / "fixtures" / "seed_menu_items.json"
++    rows = json.loads(fixture.read_text(encoding="utf-8"))
++    return [
++        Row(
++            id=m["item_id"], item_code=m["item_id"], name=m["name"],
++            price_paise=m["price_paise"], is_active=True, available=m["available"],
++            multilingual_names=m["multilingual_names"],
++            aliases=[Row(alias=a) for a in m["aliases"]],
++            modifiers=[Row(name=a) for a in m["allowed_customizations"]],
++        ) for m in rows
++    ]
++
++
++def assert_correct_draft(draft):
++    assert draft["estimated_total_paise"] == 26000
++    assert len(draft["items"]) == 3
++    assert {row["item_name"]: (row["quantity"], row["notes"]) for row in draft["items"]} == {
++        "Idli (2 pcs)": (1, ""),
++        "Masala Dosa": (1, "Less onions"),
++        "Sweet Lassi": (1, ""),
++    }
++    assert not any(row["customizations"] for row in draft["items"])
++
++
++@pytest.mark.parametrize("cue", [
++    "ఫైనల్గా", "ఫైనల్‌గా", "ఫైనల్ గా", "ఫైనలగా", "ఫైనల్ ఆర్డర్", "మొత్తంగా", "final ga",
++])
++def test_readback_cues(menu, cue):
++    draft = extract(SPOKEN.replace("ఫైనల్గా", cue), menu)
++    assert_correct_draft(draft)
++    assert draft["requires_clarification"]  # keep human review before kitchen submission
++
++
++def test_readback_without_punctuation(menu):
++    assert_correct_draft(extract(SPOKEN.translate(str.maketrans("", "", ".,?")), menu))
++
++
++def test_modifier_before_summary_only(menu):
++    text = SPOKEN.replace("మసాలా దోసలో కొంచెం ఆనియన్స్ తక్కువ.", "")
++    assert_correct_draft(extract(text, menu))
++
++
++def test_modifier_after_summary_only(menu):
++    text = SPOKEN.replace("ఆ మసాలా దోసలో ఆనియన్స్ కొంచెం తక్కువ వేయండి అండ్ ", "")
++    assert_correct_draft(extract(text, menu))
++
++
++def test_readback_in_second_capture(menu):
++    first, last = SPOKEN.split("ఓకే సార్ ఫైనల్గా")
++    previous = extract(first, menu)["items"]
++    assert_correct_draft(extract("ఫైనల్గా " + last, menu, previous))
++
++
++@pytest.mark.parametrize("modifier", [
++    "ఆ మసాలా దోసలో ఆనియన్స్ కొంచెం తక్కువ వేయండి",
++    "మసాలా దోసాలో కొంచెం ఆనియన్స్ తక్కువ",
++    "మసాలా దోశలో ఉల్లిపాయలు కాస్త తక్కువ",
++    "మసాలా దోసలో తక్కువ ఉల్లిపాయలు",
++    "masala dosa lo onions konchem takkuva",
++])
++def test_references_across_dishes_and_captures(menu, modifier):
++    first = extract("ఒక మసాలా దోస, ఒక ప్లేట్ ఇడ్లీ, ఒక లస్సీ", menu)
++    updated = extract(modifier, menu, first["items"])
++    assert_correct_draft(updated)
++    assert_correct_draft(extract(modifier, menu, updated["items"]))
++
++
++@pytest.mark.parametrize("additional", ["ఇంకో ఇడ్లీ", "ఇంకా ఒక ఇడ్లీ", "మరో ఇడ్లీ", "ఫైనల్గా ఇంకో ఇడ్లీ"])
++def test_genuine_second_plate(menu, additional):
++    draft = extract("ఒక ఇడ్లీ " + additional, menu)
++    assert draft["estimated_total_paise"] == 12000
++    assert draft["items"][0]["quantity"] == 2
++
++
++def test_final_new_drink_does_not_replace_order(menu):
++    result = extract("ఒక మసాలా దోస. ఫైనల్గా ఒక లస్సీ", menu)
++    assert result["estimated_total_paise"] == 20000
++
++
++def test_two_repeated_is_two(menu):
++    result = extract("రెండు ఇడ్లీ. ఫైనల్గా రెండు ఇడ్లీ", menu)
++    assert result["estimated_total_paise"] == 12000
++
++
++def test_no_onion_is_distinct(menu):
++    draft = extract("ఒక మసాలా దోస. ఆ మసాలా దోసలో ఆనియన్స్ వద్దు.", menu)
++    assert draft["items"][0]["customizations"] == ["No onions"]
++    assert draft["items"][0]["notes"] == ""
++
++
++def test_reference_without_dish_is_not_a_sale(menu):
++    draft = extract("ఒక లస్సీ. మసాలా దోసలో ఆనియన్స్ తక్కువ.", menu)
++    assert draft["requires_clarification"]
++    assert draft["estimated_total_paise"] == 9000
++    assert draft["items"][0]["notes"] == ""
++
++
++def test_mixed_lemon_note(menu):
++    draft = extract("ఒక మసాలా దోస. మసాలా దోసలో ఆనియన్స్ తక్కువ అండ్ ఎక్స్ట్రా లెమన్.", menu)
++    assert draft["items"][0]["notes"] == "Less onions; Extra lemon"
++
++
++def test_final_new_drink_in_separate_capture(menu):
++    first = extract("ఒక మసాలా దోస", menu)
++    result = extract("ఫైనల్గా ఒక లస్సీ", menu, first["items"])
++    assert result["estimated_total_paise"] == 20000
++
++
++def test_generic_dosa_reference_is_unambiguous(menu):
++    result = extract("ఒక మసాలా దోస, ఒక ఇడ్లీ, ఒక లస్సీ. ఆ దోసలో ఆనియన్స్ తక్కువ.", menu)
++    assert_correct_draft(result)
++
++
++def test_two_different_dosas_require_clarification(menu):
++    result = extract("ఒక మసాలా దోస, ఒక ప్లేన్ దోస. ఆ దోసలో ఆనియన్స్ తక్కువ.", menu)
++    assert len(result["items"]) == 2
++    assert result["requires_clarification"]
++    assert any("Which dosa" in q for q in result["clarification_questions"])
++    assert not any(row["notes"] for row in result["items"])
++
++
++def test_quantity_split_preserves_number_in_menu_name(menu):
++    draft = extract("ఒక చికెన్ 65 ఒక ఇడ్లీ", menu)
++    assert {x["item_name"]: x["quantity"] for x in draft["items"]} == {"Chicken 65": 1, "Idli (2 pcs)": 1}
