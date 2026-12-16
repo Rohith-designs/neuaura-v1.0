@@ -3,6 +3,8 @@ import type { QueryClient } from '@tanstack/react-query';
 import { apiFetch } from '../services/api';
 import type { MenuItem } from '../types';
 
+export type TranscriptSource = 'manual' | 'mic' | 'sample' | 'wearable';
+
 export interface DraftItem {
   menu_item_id: string;
   item_code: string;
@@ -49,7 +51,7 @@ export function useOrderDraft(
   const [sessionDraftMap, setSessionDraftMap] = useState<Record<string, SessionDraftSnapshot>>({});
   const [transcript, setTranscript] = useState('');
   const [sessionTranscriptHistory, setSessionTranscriptHistory] = useState('');
-  const [transcriptSource, setTranscriptSource] = useState<'manual' | 'mic' | 'sample'>('manual');
+  const [transcriptSource, setTranscriptSource] = useState<TranscriptSource>('manual');
   const [inputLang, setInputLang] = useState('auto');
   const [draftId, setDraftId] = useState<string | null>(null);
   const [draftIntent, setDraftIntent] = useState<string | null>(null);
@@ -210,17 +212,22 @@ export function useOrderDraft(
     }
   }
 
-  async function handleExtractOrder(customText?: string) {
+  async function handleExtractOrder(
+    customText?: string,
+    overrides?: { language?: string; source?: TranscriptSource }
+  ): Promise<boolean> {
     const textToUse = (customText ?? transcript).trim();
+    const effectiveLanguage = overrides?.language ?? inputLang;
+    const effectiveSource = overrides?.source ?? transcriptSource;
     if (!activeSessionId) {
       callbacks.onBanner({ type: 'error', text: 'Select a table with an active session first.' });
-      return;
+      return false;
     }
     if (!textToUse) {
       callbacks.onBanner({ type: 'error', text: 'Enter or capture customer conversation first.' });
-      return;
+      return false;
     }
-    if (extractionLock.current) return;
+    if (extractionLock.current) return false;
     extractionLock.current = true;
     if (!captureKey.current) {
       captureKey.current = globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`;
@@ -233,8 +240,8 @@ export function useOrderDraft(
         body: JSON.stringify({
           session_id: sessionId,
           transcript: textToUse,
-          language: inputLang,
-          source: transcriptSource,
+          language: effectiveLanguage,
+          source: effectiveSource,
           existing_draft_id: draftId,
           capture_id: captureKey.current,
           edited_items: draftItems.map(({ menu_item_id, quantity, customizations, notes }) => ({
@@ -245,7 +252,7 @@ export function useOrderDraft(
           })),
         }),
       });
-      if (activeSessionIdRef.current !== sessionId) return;
+      if (activeSessionIdRef.current !== sessionId) return false;
       if (!res.replayed) {
         setSessionTranscriptHistory((previous) => [previous, textToUse].filter(Boolean).join('\n'));
       }
@@ -286,10 +293,15 @@ export function useOrderDraft(
       if (res.intent === 'REQUEST_BILL') {
         await callbacks.onRequestBill();
       } else if (res.intent === 'PROVIDE_FEEDBACK') {
-        callbacks.onSwitchToFeedback(textToUse, transcriptSource === 'mic');
+        callbacks.onSwitchToFeedback(
+          textToUse,
+          effectiveSource === 'mic' || effectiveSource === 'wearable'
+        );
       }
+      return true;
     } catch (err: any) {
       callbacks.onBanner({ type: 'error', text: err.message });
+      return false;
     } finally {
       extractionLock.current = false;
       setExtracting(false);

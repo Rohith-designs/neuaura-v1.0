@@ -20,11 +20,12 @@ import { speakWithBrowserTTS } from '../services/audioCapture';
 import { useWebSocketChannel } from '../hooks/useWebSocket';
 import { useVoiceCapture, type RecordingTarget } from '../hooks/useVoiceCapture';
 import { useOrderDraft } from '../hooks/useOrderDraft';
+import { useWearableTranscript } from '../hooks/useWearableTranscript';
 import { useAuthStore } from '../stores/authStore';
 import { AppTopBar } from '../components/AppTopBar';
 import { ModalDialog } from '../components/ModalDialog';
 import { ThemeToggle } from '../components/ThemeToggle';
-import { WaiterAssistantView, type AssistantMode } from './WaiterAssistantView';
+import { WaiterAssistantView, type AssistantMode, type OrderInputSourceMode } from './WaiterAssistantView';
 import { formatISTTime } from '../utils/time';
 import { formatINR, type MenuItem, type Order, type TableInfo, type WearableDevice } from '../types';
 
@@ -62,6 +63,10 @@ export function WaiterApp() {
 
   const [tab, setTab] = useState<WaiterTab>('home');
   const [assistantMode, setAssistantMode] = useState<AssistantMode>('order');
+  const [inputSourceMode, setInputSourceMode] = useState<OrderInputSourceMode>('browser_mic');
+  const [autoExtractOrder, setAutoExtractOrder] = useState(false);
+  const autoExtractRef = useRef(autoExtractOrder);
+  autoExtractRef.current = autoExtractOrder;
   const [selectedTableId, setSelectedTableId] = useState<string | null>(null);
   const [banner, setBanner] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
 
@@ -236,6 +241,41 @@ export function WaiterApp() {
       }
     },
   });
+
+  const wearableEnabled =
+    tab === 'assistant' &&
+    assistantMode === 'order' &&
+    inputSourceMode === 'wearable' &&
+    Boolean(activeSession?.id) &&
+    activeSession?.consent_status === 'GRANTED';
+
+  const wearable = useWearableTranscript({
+    enabled: wearableEnabled,
+    activeSessionId: activeSession?.id || null,
+    consentStatus: activeSession?.consent_status || null,
+    currentTranscript: orderDraft.transcript,
+    isExtracting: orderDraft.extracting,
+    autoExtractOrder,
+    onTranscriptReceived: async ({ transcript, normalizedLanguage }) => {
+      orderDraft.setTranscript(transcript);
+      orderDraft.setTranscriptSource('wearable');
+      orderDraft.setInputLang(normalizedLanguage);
+      if (autoExtractRef.current) {
+        return await orderDraft.handleExtractOrder(transcript, {
+          language: normalizedLanguage,
+          source: 'wearable',
+        });
+      }
+      return true;
+    },
+  });
+
+  function handleChangeInputSourceMode(mode: OrderInputSourceMode) {
+    if (mode === 'wearable' && voice.isRecording) {
+      voice.stopImmediately('Browser microphone stopped because input switched to NEUAURA Wearable.');
+    }
+    setInputSourceMode(mode);
+  }
 
   // Reset feedback/translation inputs on session change
   const prevUiSess = useRef<string | null>(null);
@@ -806,6 +846,11 @@ export function WaiterApp() {
                 onConsentUpdate={handleConsentUpdate}
                 menuItems={menuQ.data?.items || []}
                 samples={samplesQ.data || []}
+                inputSourceMode={inputSourceMode}
+                onChangeInputSourceMode={handleChangeInputSourceMode}
+                autoExtractOrder={autoExtractOrder}
+                onChangeAutoExtractOrder={setAutoExtractOrder}
+                wearable={wearable}
                 voice={{
                   ...voice,
                   onToggleRecording: handleToggleRecording,

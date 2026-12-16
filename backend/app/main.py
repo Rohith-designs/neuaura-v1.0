@@ -1,6 +1,6 @@
 from contextlib import asynccontextmanager
 from pathlib import Path
-
+from app.api import hardware
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
@@ -67,6 +67,13 @@ app.include_router(billing_payments.router)
 app.include_router(feedback_analytics.router)
 app.include_router(websockets.router)
 
+app.include_router(auth.router)
+app.include_router(devices.router)
+app.include_router(tables_sessions.router)
+app.include_router(menu.router)
+app.include_router(ai_endpoints.router)
+
+app.include_router(hardware.router)
 
 @app.get("/api/health", tags=["System"])
 async def health_check():

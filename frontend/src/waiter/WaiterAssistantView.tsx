@@ -9,6 +9,7 @@ import {
   Minus,
   Plus,
   QrCode,
+  Radio,
   Receipt,
   Search,
   Send,
@@ -18,12 +19,15 @@ import {
   Volume2,
 } from 'lucide-react';
 import { ConsentBanner } from '../components/ConsentBanner';
-import type { DraftItem } from '../hooks/useOrderDraft';
+import type { DraftItem, TranscriptSource } from '../hooks/useOrderDraft';
 import type { RecordingTarget } from '../hooks/useVoiceCapture';
+import type { WearableTranscriptState } from '../hooks/useWearableTranscript';
 import { speakWithBrowserTTS } from '../services/audioCapture';
+import { formatISTTimeWithSeconds } from '../utils/time';
 import { formatINR, type MenuItem } from '../types';
 
 export type AssistantMode = 'order' | 'translation' | 'feedback' | 'service';
+export type OrderInputSourceMode = 'browser_mic' | 'wearable';
 
 const FREQUENT_CODES = ['SB003', 'SB001', 'CB001', 'IB001', 'FL001', 'BV002', 'BV004'];
 
@@ -60,6 +64,11 @@ interface WaiterAssistantViewProps {
   onConsentUpdate: (granted: boolean, method: string) => Promise<void>;
   menuItems: MenuItem[];
   samples: any[];
+  inputSourceMode: OrderInputSourceMode;
+  onChangeInputSourceMode: (mode: OrderInputSourceMode) => void;
+  autoExtractOrder: boolean;
+  onChangeAutoExtractOrder: (enabled: boolean) => void;
+  wearable: WearableTranscriptState;
   voice: {
     isRecording: boolean;
     audioProcessing: boolean;
@@ -73,8 +82,8 @@ interface WaiterAssistantViewProps {
     transcript: string;
     setTranscript: (s: string) => void;
     sessionTranscriptHistory: string;
-    transcriptSource: 'manual' | 'mic' | 'sample';
-    setTranscriptSource: (s: 'manual' | 'mic' | 'sample') => void;
+    transcriptSource: TranscriptSource;
+    setTranscriptSource: (s: TranscriptSource) => void;
     inputLang: string;
     setInputLang: (l: string) => void;
     draftIntent: string | null;
@@ -96,7 +105,10 @@ interface WaiterAssistantViewProps {
     mutateDraft: (fn: (items: DraftItem[]) => DraftItem[]) => void;
     addMenuItemToDraft: (item: MenuItem) => void;
     clearDraft: () => void;
-    handleExtractOrder: () => Promise<void>;
+    handleExtractOrder: (
+      customText?: string,
+      overrides?: { language?: string; source?: TranscriptSource }
+    ) => Promise<boolean>;
     handleConfirmOrder: () => Promise<void>;
   };
   translation: {
@@ -141,6 +153,11 @@ export function WaiterAssistantView({
   onConsentUpdate,
   menuItems,
   samples,
+  inputSourceMode,
+  onChangeInputSourceMode,
+  autoExtractOrder,
+  onChangeAutoExtractOrder,
+  wearable,
   voice,
   orderDraft,
   translation,
@@ -252,65 +269,187 @@ export function WaiterAssistantView({
               </select>
             </div>
 
-            {/* Recording Button & Live Waveform */}
-            <div className="flex items-center gap-3 p-3 rounded-xl bg-[var(--bg-secondary)]">
+            {/* Input Source Selector */}
+            <div
+              className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-[var(--bg-secondary)]"
+              role="group"
+              aria-label="Order input source"
+            >
               <button
                 type="button"
-                onClick={() => voice.onToggleRecording('order')}
-                disabled={voice.audioProcessing || (!voice.isRecording && !consentGranted)}
-                className={`w-14 h-14 rounded-full inline-flex items-center justify-center shrink-0 font-medium transition ${
-                  voice.isRecording
-                    ? 'bg-red-600 text-white animate-pulse'
-                    : 'bg-[#0F766E] hover:bg-[#0d655e] text-white disabled:opacity-40'
+                aria-pressed={inputSourceMode === 'browser_mic'}
+                onClick={() => onChangeInputSourceMode('browser_mic')}
+                className={`min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-medium inline-flex items-center justify-center gap-1.5 transition ${
+                  inputSourceMode === 'browser_mic'
+                    ? 'bg-[var(--bg-surface)] text-[#0F766E] dark:text-[#14B8A6] shadow-xs'
+                    : 'text-[var(--text-muted)]'
                 }`}
-                aria-label={voice.isRecording ? 'Stop voice recording' : 'Start voice recording'}
               >
-                {voice.isRecording ? <MicOff className="w-6 h-6" /> : <Mic className="w-6 h-6" />}
+                <Mic className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Browser Microphone</span>
               </button>
-              <div className="flex-1 min-w-0">
-                <div className="flex items-center justify-between text-xs mb-1">
-                  <span className="font-medium">
-                    {voice.audioProcessing
-                      ? 'Transcribing audio…'
-                      : voice.isRecording
-                        ? `Recording live audio… (${voice.recordSeconds}s)`
-                        : !consentGranted
-                          ? 'Grant consent above to enable mic'
-                          : 'Tap mic to capture authorized order'}
-                  </span>
-                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--bg-surface)] text-[var(--text-muted)]">
-                    {orderDraft.transcriptSource === 'sample'
-                      ? 'SIMULATED SAMPLE'
-                      : orderDraft.transcriptSource === 'mic'
-                        ? 'LIVE MIC'
-                        : 'MANUAL INPUT'}
-                  </span>
-                </div>
-                <div className="h-6 flex items-end gap-1" aria-hidden="true">
-                  {voice.waveBars.map((b, i) => (
-                    <span
-                      key={i}
-                      className="flex-1 rounded-full bg-[#14B8A6] transition-all"
-                      style={{ height: `${Math.max(12, Math.round(b * 100))}%` }}
-                    />
-                  ))}
-                </div>
-              </div>
+              <button
+                type="button"
+                aria-pressed={inputSourceMode === 'wearable'}
+                onClick={() => onChangeInputSourceMode('wearable')}
+                className={`min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-medium inline-flex items-center justify-center gap-1.5 transition ${
+                  inputSourceMode === 'wearable'
+                    ? 'bg-[var(--bg-surface)] text-[#0F766E] dark:text-[#14B8A6] shadow-xs'
+                    : 'text-[var(--text-muted)]'
+                }`}
+              >
+                <Radio className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>NEUAURA Wearable</span>
+              </button>
             </div>
 
-            {voice.audioMetrics && (
-              <div className="text-[11px] text-[var(--text-muted)] flex flex-wrap gap-3">
-                <span>DSP: {voice.audioMetrics.noise_suppression_method}</span>
-                <span>RMS: {voice.audioMetrics.rms_db_before} dB → {voice.audioMetrics.rms_db_after} dB</span>
-                <span>VAD segments: {voice.audioMetrics.speech_segments?.length || 0}</span>
-                <span>Latency: {voice.audioMetrics.processing_latency_ms} ms</span>
+            {inputSourceMode === 'browser_mic' ? (
+              <>
+                {/* Recording Button & Live Waveform */}
+                <div className="flex items-center gap-3 p-3 rounded-xl bg-[var(--bg-secondary)]">
+                  <button
+                    type="button"
+                    onClick={() => voice.onToggleRecording('order')}
+                    disabled={voice.audioProcessing || (!voice.isRecording && !consentGranted)}
+                    className={`w-14 h-14 rounded-full inline-flex items-center justify-center shrink-0 font-medium transition ${
+                      voice.isRecording
+                        ? 'bg-red-600 text-white animate-pulse'
+                        : 'bg-[#0F766E] hover:bg-[#0d655e] text-white disabled:opacity-40'
+                    }`}
+                    aria-label={voice.isRecording ? 'Stop voice recording' : 'Start voice recording'}
+                  >
+                    {voice.isRecording ? <MicOff className="w-6 h-6" /> : <Mic className="w-6 h-6" />}
+                  </button>
+                  <div className="flex-1 min-w-0">
+                    <div className="flex items-center justify-between text-xs mb-1">
+                      <span className="font-medium">
+                        {voice.audioProcessing
+                          ? 'Transcribing audio…'
+                          : voice.isRecording
+                            ? `Recording live audio… (${voice.recordSeconds}s)`
+                            : !consentGranted
+                              ? 'Grant consent above to enable mic'
+                              : 'Tap mic to capture authorized order'}
+                      </span>
+                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--bg-surface)] text-[var(--text-muted)]">
+                        {orderDraft.transcriptSource === 'sample'
+                          ? 'SIMULATED SAMPLE'
+                          : orderDraft.transcriptSource === 'mic'
+                            ? 'LIVE MIC'
+                            : orderDraft.transcriptSource === 'wearable'
+                              ? 'NEUAURA WEARABLE'
+                              : 'MANUAL INPUT'}
+                      </span>
+                    </div>
+                    <div className="h-6 flex items-end gap-1" aria-hidden="true">
+                      {voice.waveBars.map((b, i) => (
+                        <span
+                          key={i}
+                          className="flex-1 rounded-full bg-[#14B8A6] transition-all"
+                          style={{ height: `${Math.max(12, Math.round(b * 100))}%` }}
+                        />
+                      ))}
+                    </div>
+                  </div>
+                </div>
+
+                {voice.audioMetrics && (
+                  <div className="text-[11px] text-[var(--text-muted)] flex flex-wrap gap-3">
+                    <span>DSP: {voice.audioMetrics.noise_suppression_method}</span>
+                    <span>RMS: {voice.audioMetrics.rms_db_before} dB → {voice.audioMetrics.rms_db_after} dB</span>
+                    <span>VAD segments: {voice.audioMetrics.speech_segments?.length || 0}</span>
+                    <span>Latency: {voice.audioMetrics.processing_latency_ms} ms</span>
+                  </div>
+                )}
+              </>
+            ) : (
+              <div
+                className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-secondary)] p-3.5 space-y-3"
+                aria-label="NEUAURA Wearable transcript listener"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Radio className="w-4 h-4 text-[#0F766E] dark:text-[#14B8A6]" aria-hidden="true" />
+                    <span className="text-xs font-semibold">Device ID: {wearable.deviceId}</span>
+                  </div>
+                  <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer select-none min-h-[32px]">
+                    <input
+                      type="checkbox"
+                      checked={autoExtractOrder}
+                      onChange={(e) => onChangeAutoExtractOrder(e.target.checked)}
+                      className="h-4 w-4 rounded accent-[#0F766E]"
+                    />
+                    <span>Auto Extract Order</span>
+                  </label>
+                </div>
+
+                <div className="rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] px-3 py-2 flex items-center gap-2 text-xs">
+                  {consentGranted && !wearable.error && wearable.status === 'waiting' && (
+                    <span className="w-2 h-2 rounded-full bg-[#14B8A6] animate-pulse shrink-0" aria-hidden="true" />
+                  )}
+                  <span className="font-medium">
+                    {!consentGranted
+                      ? 'Grant recording consent above to listen for NEUAURA Wearable transcripts.'
+                      : wearable.status === 'waiting'
+                        ? 'Waiting for wearable input'
+                        : wearable.statusMessage}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+                  <div className="rounded-lg bg-[var(--bg-page)] border border-[var(--border-subtle)] px-3 py-2">
+                    <div className="text-[11px] text-[var(--text-muted)]">Last transcript received time</div>
+                    <div className="font-medium mt-0.5">
+                      {wearable.lastReceivedAt ? formatISTTimeWithSeconds(wearable.lastReceivedAt) : '—'}
+                    </div>
+                  </div>
+                  <div className="rounded-lg bg-[var(--bg-page)] border border-[var(--border-subtle)] px-3 py-2">
+                    <div className="text-[11px] text-[var(--text-muted)]">Detected language</div>
+                    <div className="font-medium mt-0.5">{wearable.lastLanguage || '—'}</div>
+                  </div>
+                </div>
+
+                <div className="rounded-lg bg-[var(--bg-page)] border border-[var(--border-subtle)] px-3 py-2 text-xs space-y-1">
+                  <div className="text-[11px] text-[var(--text-muted)]">Received transcript</div>
+                  <div className="font-medium whitespace-pre-wrap break-words" dir="auto">
+                    {wearable.lastTranscript || 'No transcript received yet.'}
+                  </div>
+                </div>
+
+                <div className="text-[11px] text-[var(--text-muted)] flex flex-wrap items-center justify-between gap-2">
+                  <span>
+                    Processing status: <strong className="text-[var(--text-primary)]">{wearable.statusMessage}</strong>
+                  </span>
+                </div>
+
+                {wearable.error && (
+                  <div
+                    role="alert"
+                    className="rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-700 dark:text-red-300"
+                  >
+                    Backend error: {wearable.error}
+                  </div>
+                )}
               </div>
             )}
 
             <div>
-              <label htmlFor="order-transcript" className="block text-xs font-medium mb-1">
-                Conversation Transcript (Editable)
-              </label>
+              <div className="flex items-center justify-between gap-2 mb-1">
+                <label htmlFor="order-transcript" className="block text-xs font-medium">
+                  Conversation Transcript (Editable)
+                </label>
+                {inputSourceMode === 'wearable' && (
+                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--bg-secondary)] text-[var(--text-muted)]">
+                    {orderDraft.transcriptSource === 'sample'
+                      ? 'SIMULATED SAMPLE'
+                      : orderDraft.transcriptSource === 'mic'
+                        ? 'LIVE MIC'
+                        : orderDraft.transcriptSource === 'wearable'
+                          ? 'NEUAURA WEARABLE'
+                          : 'MANUAL INPUT'}
+                  </span>
+                )}
+              </div>
               {orderDraft.sessionTranscriptHistory && (
                 <details className="mb-2 rounded-lg bg-[var(--bg-secondary)] px-3 py-2 text-xs">
                   <summary className="cursor-pointer font-medium">Previous session transcript</summary>

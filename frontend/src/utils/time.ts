@@ -40,6 +40,17 @@ export function formatISTTime(ts?: string | null): string {
   });
 }
 
+export function formatISTTimeWithSeconds(ts?: string | null): string {
+  const ms = parseUtcTimestamp(ts);
+  if (!Number.isFinite(ms)) return '—';
+  return new Date(ms).toLocaleTimeString('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+}
+
 export function formatISTDateTime(ts?: string | null): string {
   const ms = parseUtcTimestamp(ts);
   if (!Number.isFinite(ms)) return '—';
