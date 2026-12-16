@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import { apiFetch } from '../services/api';
 
 export interface HardwareTranscriptPayload {
@@ -17,6 +17,8 @@ export type WearableListenerStatus =
   | 'received'
   | 'extracting'
   | 'extracted'
+  | 'translating'
+  | 'translated'
   | 'skipped_busy'
   | 'error';
 
@@ -33,6 +35,7 @@ export interface WearableTranscriptState {
 
 interface UseWearableTranscriptOptions {
   enabled: boolean;
+  mode: 'order' | 'translation';
   activeSessionId: string | null;
   consentStatus: string | null;
   currentTranscript: string;
@@ -45,6 +48,7 @@ interface UseWearableTranscriptOptions {
     transcript: string;
     language: string;
     normalizedLanguage: string;
+    signal: AbortSignal;
     timestamp: string;
   }) => Promise<boolean> | boolean;
 }
@@ -75,6 +79,7 @@ export function normalizeWearableLanguage(language?: string | null): string {
 
 export function useWearableTranscript({
   enabled,
+  mode,
   activeSessionId,
   consentStatus,
   currentTranscript,
@@ -117,8 +122,8 @@ export function useWearableTranscript({
     }
   }
 
-  // Reset listener state whenever the active table session changes
-  useEffect(() => {
+  // A new table or mode must never inherit the last displayed utterance.
+  useLayoutEffect(() => {
     generationRef.current += 1;
     baselineEstablishedRef.current = false;
     setBaselineReady(false);
@@ -137,9 +142,9 @@ export function useWearableTranscript({
       setStatus('waiting');
       setStatusMessage('Waiting for wearable input');
     }
-  }, [activeSessionId]);
+  }, [activeSessionId, mode, consentStatus]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!activeSessionId) {
       baselineEstablishedRef.current = false;
       setBaselineReady(false);
@@ -173,7 +178,8 @@ export function useWearableTranscript({
 
     let cancelled = false;
     let timerId: number | undefined;
-    let currentAbort: AbortController | null = null;
+    // One lifetime for polling and translation, including any pending speech playback.
+    const controller = new AbortController();
 
     async function pollOnce() {
       if (cancelled || myGen !== generationRef.current || activeSessionIdRef.current !== mySessionId) {
@@ -184,12 +190,11 @@ export function useWearableTranscript({
       }
 
       inFlightRef.current = true;
-      currentAbort = new AbortController();
 
       try {
         const res = await apiFetch<{ success: boolean; data: HardwareTranscriptPayload | null }>(
           '/api/hardware/waiter/transcript',
-          { signal: currentAbort.signal }
+          { signal: controller.signal }
         );
 
         if (cancelled || myGen !== generationRef.current || activeSessionIdRef.current !== mySessionId) {
@@ -235,7 +240,7 @@ export function useWearableTranscript({
           return;
         }
 
-        if (isExtractingRef.current || currentTranscriptRef.current.trim().length > 0) {
+        if (mode === 'order' && (isExtractingRef.current || currentTranscriptRef.current.trim().length > 0)) {
           setStatus('skipped_busy');
           setStatusMessage(
             'New wearable transcript received while an unsaved transcript or extraction was active; existing draft was preserved.'
@@ -252,7 +257,10 @@ export function useWearableTranscript({
         setLastLanguage(rawLanguage);
         setLastTranscript(trimmed);
 
-        if (autoExtractRef.current) {
+        if (mode === 'translation') {
+          setStatus('translating');
+          setStatusMessage('Translating wearable speech…');
+        } else if (autoExtractRef.current) {
           setStatus('extracting');
           setStatusMessage('Extracting structured order from wearable transcript…');
         } else {
@@ -267,13 +275,17 @@ export function useWearableTranscript({
           language: rawLanguage,
           normalizedLanguage,
           timestamp: receivedAt,
+          signal: controller.signal,
         });
 
         if (cancelled || myGen !== generationRef.current || activeSessionIdRef.current !== mySessionId) {
           return;
         }
 
-        if (autoExtractRef.current) {
+        if (mode === 'translation') {
+          setStatus(ok ? 'translated' : 'error');
+          setStatusMessage(ok ? 'Ready for the next speaker' : 'Translation failed. Review the text and retry.');
+        } else if (autoExtractRef.current) {
           if (ok) {
             setStatus('extracted');
             setStatusMessage('Order draft updated — review and confirm to send to kitchen.');
@@ -296,7 +308,6 @@ export function useWearableTranscript({
         setStatusMessage('Backend connectivity error while waiting for wearable input.');
       } finally {
         inFlightRef.current = false;
-        currentAbort = null;
         if (!cancelled && myGen === generationRef.current && activeSessionIdRef.current === mySessionId) {
           timerId = window.setTimeout(pollOnce, pollIntervalMs);
         }
@@ -310,10 +321,10 @@ export function useWearableTranscript({
       if (timerId !== undefined) {
         window.clearTimeout(timerId);
       }
-      currentAbort?.abort();
+      controller.abort();
       inFlightRef.current = false;
     };
-  }, [enabled, activeSessionId, consentStatus, pollIntervalMs]);
+  }, [enabled, mode, activeSessionId, consentStatus, pollIntervalMs]);
 
   return {
     deviceId,

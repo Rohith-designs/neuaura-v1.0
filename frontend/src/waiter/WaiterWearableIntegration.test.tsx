@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { WaiterApp } from './WaiterApp';
 import { useAuthStore } from '../stores/authStore';
@@ -114,19 +114,23 @@ function jsonResponse(body: unknown, status = 200) {
   });
 }
 
-function renderWaiterApp() {
+async function renderWaiterApp() {
   const qc = new QueryClient({
     defaultOptions: {
       queries: { retry: false, staleTime: 0 },
     },
   });
-  return render(
+  render(
     <QueryClientProvider client={qc}>
       <MemoryRouter>
         <WaiterApp />
       </MemoryRouter>
     </QueryClientProvider>
   );
+  // Flush React Query's initial notifications before working with the table UI.
+  if (vi.isFakeTimers()) {
+    await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+  }
 }
 
 describe('Waiter NEUAURA Wearable Integration', () => {
@@ -152,9 +156,126 @@ describe('Waiter NEUAURA Wearable Integration', () => {
   });
 
   afterEach(() => {
+    cleanup();
     vi.useRealTimers();
     vi.unstubAllGlobals();
     useAuthStore.getState().logout();
+  });
+
+  function mockTranslationFeed(consent = 'GRANTED') {
+    let latest = { id: 'baseline', transcript: 'Already received', language: 'en-IN' };
+    const turns: any[] = [];
+    const speech: any[] = [];
+    let polls = 0;
+    const extract = vi.fn();
+    const translate = vi.fn(async (body: any, _signal?: AbortSignal | null) => jsonResponse({
+      original_text: body.text, translated_text: 'Translated ' + body.text,
+      source_language: body.source_language, target_language: body.target_language,
+    }));
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input);
+      if (path === '/api/hardware/waiter/transcript') {
+        polls++;
+        return jsonResponse({ success: true, data: { ...latest, device_id: 'NEUAURA-001', source: 'wearable' } });
+      }
+      if (path === '/api/translate-message') {
+        const body = JSON.parse(String(init?.body));
+        turns.push(body);
+        return translate(body, init?.signal);
+      }
+      if (path === '/api/speak') {
+        speech.push(JSON.parse(String(init?.body)));
+        return jsonResponse({ use_browser_tts: true });
+      }
+      if (path === '/api/orders/extract' || path === '/api/orders/confirm') extract();
+      if (path === '/api/tables') return jsonResponse(makeTables(consent));
+      if (path === '/api/menu') return jsonResponse({ items: MENU_ITEMS });
+      if (path === '/api/sessions') return jsonResponse({ already_active: true });
+      return jsonResponse([]);
+    });
+    return {
+      turns, speech, extract, translate, polls: () => polls,
+      next: async (id: string, transcript: string, language: string) => {
+        latest = { id, transcript, language };
+        await act(async () => { await vi.advanceTimersByTimeAsync(1100); });
+      },
+    };
+  }
+
+  it('routes fresh wearable turns in both directions without touching a pending order', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const feed = mockTranslationFeed();
+    await renderWaiterApp();
+    fireEvent.click(await screen.findByRole('button', { name: 'Assistant' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'NEUAURA Wearable' }));
+    fireEvent.click(screen.getByLabelText('Auto Extract Order'));
+    fireEvent.change(screen.getByLabelText(/conversation transcript/i), { target: { value: 'Keep this draft' } });
+    fireEvent.click(screen.getByRole('tab', { name: 'Translate' }));
+    expect(screen.getByRole('button', { name: 'NEUAURA Wearable' })).toHaveAttribute('aria-pressed', 'true');
+    await waitFor(() => expect(feed.polls()).toBeGreaterThanOrEqual(2));
+    await feed.next('boot', 'ESP32 booted', 'en-IN');
+    expect(feed.turns).toEqual([]);
+    await feed.next('a', 'पानी चाहिए', 'hi-IN');
+    await feed.next('a', 'पानी चाहिए', 'hi-IN');
+    expect(feed.turns).toEqual([{
+      text: 'पानी चाहिए', speaker: 'customer', source_language: 'hi', target_language: 'te', session_id: 'session-1',
+    }]);
+    expect(feed.speech).toEqual([{ text: 'Translated पानी चाहिए', language: 'te' }]);
+    fireEvent.click(screen.getByLabelText('Auto-play audio'));
+    await feed.next('b', 'మీ ఆర్డర్ సిద్ధంగా ఉంది', 'te-IN');
+    expect(feed.turns[1]).toMatchObject({ speaker: 'waiter', source_language: 'te', target_language: 'hi' });
+    expect(feed.speech).toHaveLength(1);
+    expect(screen.getByLabelText('Latest wearable translation')).toHaveTextContent('Translated మీ ఆర్డర్ సిద్ధంగా ఉంది');
+    fireEvent.change(screen.getByLabelText('Wearable speaker'), { target: { value: 'waiter' } });
+    fireEvent.change(screen.getByLabelText('Waiter language'), { target: { value: 'en' } });
+    await feed.next('c', 'Please wait', 'unknown');
+    expect(feed.turns[2]).toMatchObject({ speaker: 'waiter', source_language: 'en', target_language: 'hi' });
+    fireEvent.click(screen.getByRole('tab', { name: 'Order' }));
+    await feed.next('c', 'Please wait', 'unknown');
+    expect(screen.getByLabelText(/conversation transcript/i)).toHaveValue('Keep this draft');
+    expect(feed.extract).not.toHaveBeenCalled();
+    expect(feed.turns).toHaveLength(3);
+  });
+
+  it('allows selecting the wearable from Translate and requires recording consent', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const feed = mockTranslationFeed('PENDING');
+    await renderWaiterApp();
+    fireEvent.click(await screen.findByRole('button', { name: 'Assistant' }));
+    fireEvent.click(await screen.findByRole('tab', { name: 'Translate' }));
+    fireEvent.click(screen.getByRole('button', { name: 'NEUAURA Wearable' }));
+    await feed.next('no-consent', 'Please wait', 'en-IN');
+    expect(feed.polls()).toBe(0);
+    expect(feed.turns).toEqual([]);
+    fireEvent.click(screen.getByRole('button', { name: 'Browser Microphone' }));
+    expect(screen.getByRole('button', { name: 'Record customer' })).toBeDisabled();
+  });
+
+  it('cancels late wearable translations on exit and resumes after a failed translation', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const feed = mockTranslationFeed();
+    await renderWaiterApp();
+    fireEvent.click(await screen.findByRole('button', { name: 'Assistant' }));
+    fireEvent.click(await screen.findByRole('tab', { name: 'Translate' }));
+    fireEvent.click(screen.getByRole('button', { name: 'NEUAURA Wearable' }));
+    await waitFor(() => expect(feed.polls()).toBe(1));
+    feed.translate.mockResolvedValueOnce(jsonResponse({ detail: 'Provider busy' }, 502));
+    await feed.next('error', 'Water please', 'en-IN');
+    expect(screen.getByText('Provider busy')).toBeInTheDocument();
+    expect(screen.getByPlaceholderText(/Customer speech/)).toHaveValue('Water please');
+    let finish!: (value: Response) => void;
+    feed.translate.mockImplementationOnce(() => new Promise<Response>(resolve => { finish = resolve; }));
+    await feed.next('late', 'Tea', 'en-IN');
+    expect(feed.turns).toHaveLength(2);
+    fireEvent.click(screen.getByRole('button', { name: 'Browser Microphone' }));
+    expect(feed.translate.mock.calls[1][1]?.aborted).toBe(true);
+    const count = feed.polls();
+    await act(async () => { finish(jsonResponse({ original_text: 'Tea', translated_text: 'Late result' })); });
+    await feed.next('other', 'Anything else', 'en-IN');
+    expect(feed.polls()).toBe(count);
+    expect(feed.speech).toHaveLength(0);
+    expect(screen.queryByText('Late result')).toBeNull();
+    expect(feed.extract).not.toHaveBeenCalled();
   });
 
   it('ignores empty/startup messages and normalizes wearable languages', () => {
@@ -178,6 +299,7 @@ describe('Waiter NEUAURA Wearable Integration', () => {
   });
 
   it('requires recording consent before polling and preserves browser mic option', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
     const hardwareCalls: string[] = [];
     vi.stubGlobal(
       'fetch',
@@ -200,7 +322,7 @@ describe('Waiter NEUAURA Wearable Integration', () => {
       })
     );
 
-    renderWaiterApp();
+    await renderWaiterApp();
 
     fireEvent.click(await screen.findByRole('button', { name: /assistant/i }));
     expect(await screen.findByRole('button', { name: /browser microphone/i })).toBeInTheDocument();
@@ -253,7 +375,7 @@ describe('Waiter NEUAURA Wearable Integration', () => {
       })
     );
 
-    renderWaiterApp();
+    await renderWaiterApp();
     fireEvent.click(await screen.findByRole('button', { name: /assistant/i }));
     fireEvent.click(await screen.findByRole('button', { name: /neuaura wearable/i }));
 
@@ -360,7 +482,7 @@ describe('Waiter NEUAURA Wearable Integration', () => {
       })
     );
 
-    renderWaiterApp();
+    await renderWaiterApp();
     fireEvent.click(await screen.findByRole('button', { name: /assistant/i }));
     fireEvent.click(await screen.findByRole('button', { name: /neuaura wearable/i }));
     await waitFor(() => expect(screen.getAllByText('Waiting for wearable input').length).toBeGreaterThan(0));
@@ -475,7 +597,7 @@ describe('Waiter NEUAURA Wearable Integration', () => {
       })
     );
 
-    renderWaiterApp();
+    await renderWaiterApp();
     fireEvent.click(await screen.findByRole('button', { name: /assistant/i }));
     fireEvent.click(await screen.findByRole('button', { name: /neuaura wearable/i }));
     await waitFor(() => expect(screen.getAllByText('Waiting for wearable input').length).toBeGreaterThan(0));
@@ -595,7 +717,7 @@ describe('Waiter NEUAURA Wearable Integration', () => {
       })
     );
 
-    renderWaiterApp();
+    await renderWaiterApp();
     fireEvent.click(await screen.findByRole('button', { name: /assistant/i }));
     fireEvent.click(await screen.findByRole('button', { name: /neuaura wearable/i }));
     await waitFor(() => expect(pollStep).toBe(1));

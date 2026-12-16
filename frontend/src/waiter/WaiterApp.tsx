@@ -71,6 +71,7 @@ export function WaiterApp() {
   const [banner, setBanner] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
 
   // Two-way translation state
+  const [wearableSpeaker, setWearableSpeaker] = useState<'auto' | 'customer' | 'waiter'>('auto');
   const [custLang, setCustLang] = useState('hi');
   const [waiterLang, setWaiterLang] = useState('te');
   const [custInput, setCustInput] = useState('');
@@ -244,19 +245,31 @@ export function WaiterApp() {
 
   const wearableEnabled =
     tab === 'assistant' &&
-    assistantMode === 'order' &&
+    (assistantMode === 'order' || assistantMode === 'translation') &&
     inputSourceMode === 'wearable' &&
     Boolean(activeSession?.id) &&
     activeSession?.consent_status === 'GRANTED';
 
   const wearable = useWearableTranscript({
     enabled: wearableEnabled,
+    mode: assistantMode === 'translation' ? 'translation' : 'order',
     activeSessionId: activeSession?.id || null,
     consentStatus: activeSession?.consent_status || null,
     currentTranscript: orderDraft.transcript,
     isExtracting: orderDraft.extracting,
     autoExtractOrder,
-    onTranscriptReceived: async ({ transcript, normalizedLanguage }) => {
+    onTranscriptReceived: async ({ transcript, normalizedLanguage, signal }) => {
+      if (assistantMode === 'translation') {
+        // The wearable identifies a language, not a speaker. A manual choice
+        // takes precedence for code-mixed speech and incorrect language tags.
+        const detected = normalizedLanguage.split('-')[0];
+        const speaker = wearableSpeaker === 'auto'
+          ? (detected === waiterLang && waiterLang !== custLang ? 'waiter' : 'customer')
+          : wearableSpeaker;
+        const source = wearableSpeaker === 'auto' && detected !== 'auto' ? detected : undefined;
+        return handleTranslateTurn(speaker, transcript, { signal, source });
+      }
+      if (assistantMode !== 'order') return false;
       orderDraft.setTranscript(transcript);
       orderDraft.setTranscriptSource('wearable');
       orderDraft.setInputLang(normalizedLanguage);
@@ -290,6 +303,7 @@ export function WaiterApp() {
     setFeedbackCaptureMethod('MANUAL');
     setCustInput('');
     setWaiterInput('');
+    setWearableSpeaker('auto');
     setTransHistory([]);
   }, [activeSession?.id]);
 
@@ -424,14 +438,20 @@ export function WaiterApp() {
     }
   }
 
-  async function handleTranslateTurn(speaker: 'customer' | 'waiter', textOverride?: string) {
+  async function handleTranslateTurn(
+    speaker: 'customer' | 'waiter',
+    textOverride?: string,
+    device?: { signal: AbortSignal; source?: string }
+  ): Promise<boolean> {
     const text = (textOverride ?? (speaker === 'customer' ? custInput : waiterInput)).trim();
-    if (!text) return;
+    const signal = device?.signal;
+    if (!text || signal?.aborted) return false;
     const sessionId = activeSession?.id || null;
-    const src = speaker === 'customer' ? custLang : waiterLang;
+    const src = device?.source ?? (speaker === 'customer' ? custLang : waiterLang);
     const tgt = speaker === 'customer' ? waiterLang : custLang;
     try {
       const res = await apiFetch('/api/translate-message', {
+        signal,
         method: 'POST',
         body: JSON.stringify({
           text,
@@ -441,33 +461,80 @@ export function WaiterApp() {
           session_id: sessionId,
         }),
       });
-      if (activeSessionIdRef.current !== sessionId) return;
-      const entry = { id: Date.now(), speaker, ...res };
+      if (signal?.aborted || activeSessionIdRef.current !== sessionId) return false;
+      const entry = { ...res, id: Date.now(), speaker, wearable: !!device };
       setTransHistory((prev) => [entry, ...prev]);
-      if (speaker === 'customer') setCustInput('');
-      else setWaiterInput('');
-
-      if (autoPlayTts) {
-        setIsPlayingTts(true);
-        try {
-          const tts = await apiFetch<{ audio_base64?: string; mime_type?: string; use_browser_tts: boolean }>(
-            '/api/speak',
-            { method: 'POST', body: JSON.stringify({ text: res.translated_text, language: tgt }) }
-          );
-          if (!tts.use_browser_tts && tts.audio_base64) {
-            const audio = new Audio(`data:${tts.mime_type || 'audio/wav'};base64,${tts.audio_base64}`);
-            audio.onended = () => setIsPlayingTts(false);
-            audio.onerror = () => setIsPlayingTts(false);
-            await audio.play();
-          } else {
-            speakWithBrowserTTS(res.translated_text, tgt, () => setIsPlayingTts(false));
-          }
-        } catch {
-          speakWithBrowserTTS(res.translated_text, tgt, () => setIsPlayingTts(false));
-        }
+      if (!device) {
+        const clearSent = (value: string) => value.trim() === text ? '' : value;
+        if (speaker === 'customer') setCustInput(clearSent);
+        else setWaiterInput(clearSent);
       }
+      // Keep polling for the next speaker while speech is being synthesized.
+      if (autoPlayTts) void playTranslation(res.translated_text, tgt, sessionId, signal);
+      return true;
     } catch (err: any) {
-      setBanner({ type: 'error', text: err.message });
+      if (!signal?.aborted && activeSessionIdRef.current === sessionId) {
+        if (device) {
+          // Keep the original for manual retry without overwriting typed edits.
+          const setInput = speaker === 'customer' ? setCustInput : setWaiterInput;
+          setInput((previous) => previous || text);
+        }
+        setBanner({ type: 'error', text: err.message });
+      }
+      return false;
+    }
+  }
+
+  const playbackRef = useRef<AbortController | null>(null);
+
+  function stopPlayback() {
+    playbackRef.current?.abort();
+    playbackRef.current = null;
+    setIsPlayingTts(false);
+  }
+
+  useEffect(() => () => playbackRef.current?.abort(), [activeSession?.id]);
+
+  async function playTranslation(text: string, language: string, sessionId: string | null, signal?: AbortSignal) {
+    stopPlayback();
+    const playback = new AbortController();
+    playbackRef.current = playback;
+    const cancel = () => playback.abort();
+    let audio: HTMLAudioElement | undefined;
+    const finish = () => {
+      signal?.removeEventListener('abort', cancel);
+      if (playbackRef.current === playback) {
+        playbackRef.current = null;
+        setIsPlayingTts(false);
+      }
+    };
+    signal?.addEventListener('abort', cancel, { once: true });
+    playback.signal.addEventListener('abort', () => {
+      audio?.pause();
+      window.speechSynthesis?.cancel();
+      finish();
+    }, { once: true });
+    setIsPlayingTts(true);
+    try {
+      const tts = await apiFetch<{ audio_base64?: string; mime_type?: string; use_browser_tts: boolean }>(
+        '/api/speak',
+        { signal: playback.signal, method: 'POST', body: JSON.stringify({ text, language }) }
+      );
+      if (playback.signal.aborted || activeSessionIdRef.current !== sessionId) return finish();
+      if (!tts.use_browser_tts && tts.audio_base64) {
+        audio = new Audio(`data:${tts.mime_type || 'audio/wav'};base64,${tts.audio_base64}`);
+        audio.onended = audio.onerror = finish;
+        await audio.play();
+        return;
+      }
+    } catch {
+      // Try the browser voice if server playback is unavailable.
+    }
+    if (playback.signal.aborted || activeSessionIdRef.current !== sessionId) return finish();
+    try {
+      speakWithBrowserTTS(text, language, finish);
+    } catch {
+      finish();
     }
   }
 
@@ -857,6 +924,8 @@ export function WaiterApp() {
                 }}
                 orderDraft={orderDraft}
                 translation={{
+                  wearableSpeaker,
+                  setWearableSpeaker,
                   custLang,
                   setCustLang,
                   waiterLang,
@@ -868,7 +937,7 @@ export function WaiterApp() {
                   autoPlayTts,
                   setAutoPlayTts,
                   isPlayingTts,
-                  setIsPlayingTts,
+                  stopPlayback,
                   transHistory,
                   onTranslateTurn: handleTranslateTurn,
                 }}

@@ -112,6 +112,8 @@ interface WaiterAssistantViewProps {
     handleConfirmOrder: () => Promise<void>;
   };
   translation: {
+    wearableSpeaker: 'auto' | 'customer' | 'waiter';
+    setWearableSpeaker: (value: 'auto' | 'customer' | 'waiter') => void;
     custLang: string;
     setCustLang: (l: string) => void;
     waiterLang: string;
@@ -123,9 +125,9 @@ interface WaiterAssistantViewProps {
     autoPlayTts: boolean;
     setAutoPlayTts: (b: boolean) => void;
     isPlayingTts: boolean;
-    setIsPlayingTts: (b: boolean) => void;
+    stopPlayback: () => void;
     transHistory: any[];
-    onTranslateTurn: (speaker: 'customer' | 'waiter') => Promise<void>;
+    onTranslateTurn: (speaker: 'customer' | 'waiter') => Promise<boolean>;
   };
   feedback: {
     fbText: string;
@@ -169,6 +171,7 @@ export function WaiterAssistantView({
   const [manualAddItemId, setManualAddItemId] = useState('');
 
   const consentGranted = activeSession.consent_status === 'GRANTED';
+  const latest = translation.transHistory[0];
 
   const frequentMenuItems = useMemo(() => {
     const byCode = new Map(menuItems.filter((m) => m.available).map((m) => [m.item_code, m]));
@@ -228,6 +231,41 @@ export function WaiterAssistantView({
         ))}
       </div>
 
+      {(assistantMode === 'order' || assistantMode === 'translation') && (
+        <div
+          className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-[var(--bg-secondary)]"
+          role="group"
+          aria-label={assistantMode === 'order' ? 'Order input source' : 'Translation input source'}
+        >
+          <button
+            type="button"
+            aria-pressed={inputSourceMode === 'browser_mic'}
+            onClick={() => onChangeInputSourceMode('browser_mic')}
+            className={`min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-medium inline-flex items-center justify-center gap-1.5 transition ${
+              inputSourceMode === 'browser_mic'
+                ? 'bg-[var(--bg-surface)] text-[#0F766E] dark:text-[#14B8A6] shadow-xs'
+                : 'text-[var(--text-muted)]'
+            }`}
+          >
+            <Mic className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>Browser Microphone</span>
+          </button>
+          <button
+            type="button"
+            aria-pressed={inputSourceMode === 'wearable'}
+            onClick={() => onChangeInputSourceMode('wearable')}
+            className={`min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-medium inline-flex items-center justify-center gap-1.5 transition ${
+              inputSourceMode === 'wearable'
+                ? 'bg-[var(--bg-surface)] text-[#0F766E] dark:text-[#14B8A6] shadow-xs'
+                : 'text-[var(--text-muted)]'
+            }`}
+          >
+            <Radio className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>NEUAURA Wearable</span>
+          </button>
+        </div>
+      )}
+
       {/* MODE A: ORDER CAPTURE & DRAFT REVIEW */}
       {assistantMode === 'order' && (
         <div className="space-y-4">
@@ -267,40 +305,6 @@ export function WaiterAssistantView({
                   <option key={s.id} value={s.id}>{s.label}</option>
                 ))}
               </select>
-            </div>
-
-            {/* Input Source Selector */}
-            <div
-              className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-[var(--bg-secondary)]"
-              role="group"
-              aria-label="Order input source"
-            >
-              <button
-                type="button"
-                aria-pressed={inputSourceMode === 'browser_mic'}
-                onClick={() => onChangeInputSourceMode('browser_mic')}
-                className={`min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-medium inline-flex items-center justify-center gap-1.5 transition ${
-                  inputSourceMode === 'browser_mic'
-                    ? 'bg-[var(--bg-surface)] text-[#0F766E] dark:text-[#14B8A6] shadow-xs'
-                    : 'text-[var(--text-muted)]'
-                }`}
-              >
-                <Mic className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>Browser Microphone</span>
-              </button>
-              <button
-                type="button"
-                aria-pressed={inputSourceMode === 'wearable'}
-                onClick={() => onChangeInputSourceMode('wearable')}
-                className={`min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-medium inline-flex items-center justify-center gap-1.5 transition ${
-                  inputSourceMode === 'wearable'
-                    ? 'bg-[var(--bg-surface)] text-[#0F766E] dark:text-[#14B8A6] shadow-xs'
-                    : 'text-[var(--text-muted)]'
-                }`}
-              >
-                <Radio className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>NEUAURA Wearable</span>
-              </button>
             </div>
 
             {inputSourceMode === 'browser_mic' ? (
@@ -839,6 +843,53 @@ export function WaiterAssistantView({
       {/* MODE B: TWO-WAY VOICE TRANSLATION */}
       {assistantMode === 'translation' && (
         <div className="space-y-4">
+          {inputSourceMode === 'wearable' && (
+            <section aria-label="Wearable translation" className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 space-y-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 font-semibold">
+                  <Radio className="h-4 w-4 text-teal-600" aria-hidden="true" />
+                  {wearable.deviceId}
+                </span>
+                <label className="flex items-center gap-2">
+                  Speaker
+                  <select
+                    aria-label="Wearable speaker"
+                    value={translation.wearableSpeaker}
+                    onChange={(e) => translation.setWearableSpeaker(e.target.value as 'auto' | 'customer' | 'waiter')}
+                    className="min-h-10 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-page)] px-2"
+                  >
+                    <option value="auto">Auto by language</option>
+                    <option value="customer">Customer → Waiter</option>
+                    <option value="waiter">Waiter → Customer</option>
+                  </select>
+                </label>
+              </div>
+              <div role="status" className="text-[var(--text-muted)]">
+                {!consentGranted ? 'Grant recording consent to receive wearable speech.'
+                  : wearable.error ? wearable.error
+                  : !wearable.baselineReady ? 'Connecting to wearable…'
+                  : wearable.status === 'waiting' ? 'Ready for wearable speech'
+                  : wearable.statusMessage}
+              </div>
+              {consentGranted && translation.custLang === translation.waiterLang && (
+                <p className="text-amber-700 dark:text-amber-300">Choose different customer and waiter languages to translate.</p>
+              )}
+              {consentGranted && wearable.lastTranscript && (
+                <div aria-label="Latest wearable translation" aria-live="polite"
+                  className="rounded-xl bg-teal-500/10 p-3 space-y-1 break-words">
+                  <div dir="auto" className="text-sm text-[var(--text-muted)]">{wearable.lastTranscript}</div>
+                  {wearable.status === 'translated' && latest?.wearable && (
+                    <>
+                      <div className="font-semibold uppercase text-teal-700 dark:text-teal-300">
+                        {latest.speaker} · {latest.source_language} → {latest.target_language}
+                      </div>
+                      <div dir="auto" className="font-semibold text-base">{latest.translated_text}</div>
+                    </>
+                  )}
+                </div>
+              )}
+            </section>
+          )}
           {(voice.audioProcessing ||
             (voice.isRecording &&
               (voice.recordingTargetRef.current === 'translation-customer' ||
@@ -865,10 +916,7 @@ export function WaiterAssistantView({
               {translation.isPlayingTts && (
                 <button
                   type="button"
-                  onClick={() => {
-                    window.speechSynthesis?.cancel();
-                    translation.setIsPlayingTts(false);
-                  }}
+                  onClick={translation.stopPlayback}
                   className="px-2 py-1 rounded bg-red-600 text-white text-[11px]"
                 >
                   Stop Playback
@@ -904,6 +952,7 @@ export function WaiterAssistantView({
                   type="button"
                   onClick={() => voice.onToggleRecording('translation-customer')}
                   disabled={
+                    inputSourceMode === 'wearable' ||
                     voice.audioProcessing ||
                     (!voice.isRecording && !consentGranted) ||
                     (voice.isRecording && voice.recordingTargetRef.current !== 'translation-customer')
@@ -967,6 +1016,7 @@ export function WaiterAssistantView({
                   type="button"
                   onClick={() => voice.onToggleRecording('translation-waiter')}
                   disabled={
+                    inputSourceMode === 'wearable' ||
                     voice.audioProcessing ||
                     (!voice.isRecording && !consentGranted) ||
                     (voice.isRecording && voice.recordingTargetRef.current !== 'translation-waiter')
